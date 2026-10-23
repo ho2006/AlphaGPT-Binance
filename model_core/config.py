@@ -1,14 +1,12 @@
-import torch
-import os
-from .vocab import FORMULA_VOCAB
+from pathlib import Path
 
-class ModelConfig:
-    DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    DB_URL = f"postgresql://{os.getenv('DB_USER','postgres')}:{os.getenv('DB_PASSWORD','password')}@{os.getenv('DB_HOST','localhost')}:5432/{os.getenv('DB_NAME','crypto_quant')}"
-    BATCH_SIZE = 8192
-    TRAIN_STEPS = 1000
-    MAX_FORMULA_LEN = 12
-    TRADE_SIZE_USD = 1000.0
-    MIN_LIQUIDITY = 5000.0 # 低于此流动性视为归零/无法交易
-    BASE_FEE = 0.005 # 基础费率 0.5% (Swap + Gas + Jito Tip)
-    INPUT_DIM = FORMULA_VOCAB.feature_count
+
+ROOT = Path(__file__).resolve().parents[1]
+SYMBOLS = ("BTCUSDT", "ETHUSDT", "BNBUSDT")
+INTERVAL_MS = 14_400_000
+DATA_DIR = ROOT / "data" / "binance"
+FEATURE_NAMES = (
+    "momentum_1d", "momentum_4d", "momentum_12d", "momentum_30d",
+    "trend_4d", "trend_12d", "trend_30d", "reversal_1d",
+    "volume_pressure", "taker_pressure",
+)

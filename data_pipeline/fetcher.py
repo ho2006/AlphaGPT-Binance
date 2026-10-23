@@ -1,76 +1,38 @@
-import aiohttp
-import asyncio
-from datetime import datetime, timedelta
-import pandas as pd
-from loguru import logger
-from .config import Config
+import json
+import time
+from urllib.parse import urlencode
+from urllib.request import urlopen
 
-class BirdeyeFetcher:
-    def __init__(self):
-        self.headers = {
-            "X-API-KEY": Config.BIRDEYE_API_KEY,
-            "accept": "application/json"
-        }
-        self.semaphore = asyncio.Semaphore(5)
+from model_core.config import INTERVAL_MS, SYMBOLS
+from model_core.data_loader import validate_rows
 
-    async def get_trending_tokens(self, limit=100):
-        url = f"{Config.BIRDEYE_BASE_URL}/defi/token_trending?sort_by=rank&sort_type=asc&offset=0&limit={limit}"
-        async with aiohttp.ClientSession(headers=self.headers) as session:
-            try:
-                async with session.get(url) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        tokens = data.get('data', {}).get('tokens', [])
-                        logger.info(f"Fetched {len(tokens)} trending tokens.")
-                        return tokens
-                    else:
-                        logger.error(f"Failed to fetch trending: {resp.status}")
-                        return []
-            except Exception as e:
-                logger.error(f"Error fetching trending: {e}")
-                return []
 
-    async def get_token_history(self, session, address, days=30):
-        time_to = int(datetime.now().timestamp())
-        time_from = int((datetime.now() - timedelta(days=days)).timestamp())
-        
-        url = f"{Config.BIRDEYE_BASE_URL}/defi/ohlcv"
-        params = {
-            "address": address,
-            "type": Config.TIMEFRAME,
-            "time_from": time_from,
-            "time_to": time_to
-        }
+BASE_URL = "https://data-api.binance.vision"
 
-        async with self.semaphore:
-            try:
-                async with session.get(url, params=params) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        items = data.get('data', {}).get('items', [])
-                        if not items: return None
-                        
-                        formatted = []
-                        for item in items:
-                            dt = datetime.fromtimestamp(item['unixTime'])
-                            formatted.append((
-                                dt,
-                                address,
-                                float(item['o']),
-                                float(item['h']),
-                                float(item['l']),
-                                float(item['c']),
-                                float(item['v']),
-                                0.0
-                            ))
-                        return formatted
-                    elif resp.status == 429:
-                        logger.warning(f"Rate limited for {address}, sleeping...")
-                        await asyncio.sleep(2)
-                        return await self.get_token_history(session, address, days)
-                    else:
-                        logger.warning(f"Error {resp.status} for {address}")
-                        return None
-            except Exception as e:
-                logger.error(f"Exception for {address}: {e}")
-                return None
+
+def request_json(path, params=None):
+    query = "?" + urlencode(params) if params else ""
+    with urlopen(BASE_URL + path + query, timeout=30) as response:
+        return json.load(response)
+
+
+def fetch_klines(symbol, start_ms, end_ms, request=request_json):
+    if symbol not in SYMBOLS or start_ms >= end_ms:
+        raise ValueError("Unsupported symbol or invalid date range")
+    rows = []
+    cursor = start_ms
+    while cursor < end_ms:
+        page = request("/api/v3/klines", {"symbol": symbol, "interval": "4h", "startTime": cursor, "endTime": end_ms - 1, "limit": 1000})
+        if not isinstance(page, list):
+            raise ValueError(f"Unexpected Binance response: {symbol}")
+        if not page:
+            break
+        if page[0][0] < cursor or page[-1][0] < page[0][0]:
+            raise ValueError("Binance pagination did not advance")
+        rows.extend(row for row in page if row[6] < end_ms)
+        cursor = page[-1][0] + INTERVAL_MS
+        time.sleep(0.05)
+    frame = validate_rows(rows, symbol, end_ms)
+    if frame["time"].iloc[0] != start_ms or frame["time"].iloc[-1] + INTERVAL_MS != end_ms:
+        raise ValueError(f"Incomplete requested history: {symbol}")
+    return rows

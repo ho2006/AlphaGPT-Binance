@@ -1,51 +1,63 @@
-import pandas as pd
-import torch
-import sqlalchemy
-from .config import ModelConfig
-from .factors import FeatureEngineer
+import hashlib
+import json
+from dataclasses import dataclass
 
-class CryptoDataLoader:
-    def __init__(self):
-        self.engine = sqlalchemy.create_engine(ModelConfig.DB_URL)
-        self.feat_tensor = None
-        self.raw_data_cache = None
-        self.target_ret = None
-        self.addresses = []
-        
-    def load_data(self, limit_tokens=500):
-        print("Loading data from SQL...")
-        top_query = f"""
-        SELECT address FROM tokens 
-        LIMIT {limit_tokens} 
-        """
-        self.addresses = pd.read_sql(top_query, self.engine)['address'].tolist()
-        if not self.addresses: raise ValueError("No tokens found.")
-        addr_str = "'" + "','".join(self.addresses) + "'"
-        data_query = f"""
-        SELECT time, address, open, high, low, close, volume, liquidity, fdv
-        FROM ohlcv
-        WHERE address IN ({addr_str})
-        ORDER BY time ASC
-        """
-        df = pd.read_sql(data_query, self.engine)
-        def to_tensor(col):
-            pivot = df.pivot(index='time', columns='address', values=col)
-            pivot = pivot.reindex(columns=self.addresses)
-            pivot = pivot.fillna(method='ffill').fillna(0.0)
-            return torch.tensor(pivot.values.T, dtype=torch.float32, device=ModelConfig.DEVICE)
-        self.raw_data_cache = {
-            'open': to_tensor('open'),
-            'high': to_tensor('high'),
-            'low': to_tensor('low'),
-            'close': to_tensor('close'),
-            'volume': to_tensor('volume'),
-            'liquidity': to_tensor('liquidity'),
-            'fdv': to_tensor('fdv')
-        }
-        self.feat_tensor = FeatureEngineer.compute_features(self.raw_data_cache)
-        op = self.raw_data_cache['open']
-        t1 = torch.roll(op, -1, dims=1)
-        t2 = torch.roll(op, -2, dims=1)
-        self.target_ret = torch.log(t2 / (t1 + 1e-9))
-        self.target_ret[:, -2:] = 0.0
-        print(f"Data Ready. Shape: {self.feat_tensor.shape}")
+import numpy as np
+import pandas as pd
+
+from .config import DATA_DIR, INTERVAL_MS, SYMBOLS
+from .factors import compute_features
+
+
+def validate_rows(rows, symbol, closed_before_ms):
+    columns = ("time", "open", "high", "low", "close", "volume", "close_time", "quote_volume", "trades", "taker_base", "taker_quote", "ignore")
+    frame = pd.DataFrame(rows, columns=columns).apply(pd.to_numeric, errors="raise")
+    if frame.empty or not np.isfinite(frame.to_numpy()).all():
+        raise ValueError(f"Empty or nonfinite data: {symbol}")
+    if frame["time"].duplicated().any() or not frame["time"].is_monotonic_increasing:
+        raise ValueError(f"Duplicate or unsorted candles: {symbol}")
+    if not (frame["time"].diff().dropna() == INTERVAL_MS).all() or (frame["time"] % INTERVAL_MS != 0).any():
+        raise ValueError(f"Missing or misaligned 4h candles: {symbol}")
+    if (frame["close_time"] != frame["time"] + INTERVAL_MS - 1).any() or (frame["close_time"] >= closed_before_ms).any():
+        raise ValueError(f"Unclosed or invalid candle timestamps: {symbol}")
+    if (frame[["open", "high", "low", "close"]] <= 0).any().any():
+        raise ValueError(f"Nonpositive prices: {symbol}")
+    if ((frame["high"] < frame[["open", "close"]].max(axis=1)) | (frame["low"] > frame[["open", "close"]].min(axis=1))).any():
+        raise ValueError(f"Invalid OHLC: {symbol}")
+    if (frame[["volume", "quote_volume", "taker_base", "taker_quote", "trades"]] < 0).any().any() or (frame["taker_base"] > frame["volume"]).any():
+        raise ValueError(f"Invalid volume: {symbol}")
+    frame.index = pd.to_datetime(frame["time"], unit="ms", utc=True)
+    return frame
+
+
+@dataclass
+class MarketData:
+    dates: pd.DatetimeIndex
+    features: np.ndarray
+    returns: np.ndarray
+    opens: np.ndarray
+    indices: np.ndarray
+    hashes: dict
+    raw_rows: int
+
+
+def load_data(directory=DATA_DIR):
+    frames = []
+    hashes = {}
+    cutoff = int(pd.Timestamp.now(tz="UTC").timestamp() * 1000)
+    for symbol in SYMBOLS:
+        path = directory / f"{symbol}_4h.json"
+        content = path.read_bytes()
+        hashes[symbol] = hashlib.sha256(content).hexdigest()
+        frames.append(validate_rows(json.loads(content), symbol, cutoff))
+    if not all(frame.index.equals(frames[0].index) for frame in frames):
+        raise ValueError("Symbols must have identical timestamps")
+    features = np.stack([compute_features(frame).to_numpy() for frame in frames], axis=1)
+    opens = np.stack([frame["open"].to_numpy() for frame in frames], axis=1)
+    valid = np.isfinite(features).all(axis=(1, 2))
+    valid[-2:] = False
+    indices = np.flatnonzero(valid)
+    if len(indices) < 1000 or not np.all(np.diff(indices) == 1):
+        raise ValueError("Insufficient or discontinuous feature history")
+    returns = opens[indices + 2] / opens[indices + 1] - 1
+    return MarketData(frames[0].index[indices], features[indices], returns, opens, indices, hashes, len(frames[0]))

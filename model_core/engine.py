@@ -1,157 +1,174 @@
-import torch
-from torch.distributions import Categorical
-from tqdm import tqdm
+import argparse
+import hashlib
 import json
+import time
+from pathlib import Path
 
-from .config import ModelConfig
-from .data_loader import CryptoDataLoader
-from .alphagpt import AlphaGPT, NewtonSchulzLowRankDecay, StableRankMonitor
-from .vm import StackVM
-from .backtest import MemeBacktest
+import numpy as np
+import pandas as pd
+import torch
 
-class AlphaEngine:
-    def __init__(self, use_lord_regularization=True, lord_decay_rate=1e-3, lord_num_iterations=5):
-        """
-        Initialize AlphaGPT training engine.
-        
-        Args:
-            use_lord_regularization: Enable Low-Rank Decay (LoRD) regularization
-            lord_decay_rate: Strength of LoRD regularization
-            lord_num_iterations: Number of Newton-Schulz iterations per step
-        """
-        self.loader = CryptoDataLoader()
-        self.loader.load_data()
-        
-        self.model = AlphaGPT().to(ModelConfig.DEVICE)
-        
-        # Standard optimizer
-        self.opt = torch.optim.AdamW(self.model.parameters(), lr=1e-3)
-        
-        # Low-Rank Decay regularizer
-        self.use_lord = use_lord_regularization
-        if self.use_lord:
-            self.lord_opt = NewtonSchulzLowRankDecay(
-                self.model.named_parameters(),
-                decay_rate=lord_decay_rate,
-                num_iterations=lord_num_iterations,
-                target_keywords=["q_proj", "k_proj", "attention", "qk_norm"]
-            )
-            self.rank_monitor = StableRankMonitor(
-                self.model,
-                target_keywords=["q_proj", "k_proj"]
-            )
-        else:
-            self.lord_opt = None
-            self.rank_monitor = None
-        
-        self.vm = StackVM()
-        self.bt = MemeBacktest()
-        
-        self.best_score = -float('inf')
-        self.best_formula = None
-        self.training_history = {
-            'step': [],
-            'avg_reward': [],
-            'best_score': [],
-            'stable_rank': []
-        }
+from .backtest import backtest, summarize
+from .config import DATA_DIR, FEATURE_NAMES, ROOT, SYMBOLS
+from .data_loader import load_data
 
-    def train(self):
-        print("🚀 Starting Meme Alpha Mining with LoRD Regularization..." if self.use_lord else "🚀 Starting Meme Alpha Mining...")
-        if self.use_lord:
-            print(f"   LoRD Regularization enabled")
-            print(f"   Target keywords: ['q_proj', 'k_proj', 'attention', 'qk_norm']")
-        
-        pbar = tqdm(range(ModelConfig.TRAIN_STEPS))
-        
-        for step in pbar:
-            bs = ModelConfig.BATCH_SIZE
-            inp = torch.zeros((bs, 1), dtype=torch.long, device=ModelConfig.DEVICE)
-            
-            log_probs = []
-            tokens_list = []
-            
-            for _ in range(ModelConfig.MAX_FORMULA_LEN):
-                logits, _, _ = self.model(inp)
-                dist = Categorical(logits=logits)
-                action = dist.sample()
-                
-                log_probs.append(dist.log_prob(action))
-                tokens_list.append(action)
-                inp = torch.cat([inp, action.unsqueeze(1)], dim=1)
-            
-            seqs = torch.stack(tokens_list, dim=1)
-            
-            rewards = torch.zeros(bs, device=ModelConfig.DEVICE)
-            
-            for i in range(bs):
-                formula = seqs[i].tolist()
-                
-                res = self.vm.execute(formula, self.loader.feat_tensor)
-                
-                if res is None:
-                    rewards[i] = -5.0
-                    continue
-                
-                if res.std() < 1e-4:
-                    rewards[i] = -2.0
-                    continue
-                
-                score, ret_val = self.bt.evaluate(res, self.loader.raw_data_cache, self.loader.target_ret)
-                rewards[i] = score
-                
-                if score.item() > self.best_score:
-                    self.best_score = score.item()
-                    self.best_formula = formula
-                    tqdm.write(f"[!] New King: Score {score:.2f} | Ret {ret_val:.2%} | Formula {formula}")
-            
-            # Normalize rewards
-            adv = (rewards - rewards.mean()) / (rewards.std() + 1e-5)
-            
-            loss = 0
-            for t in range(len(log_probs)):
-                loss += -log_probs[t] * adv
-            
-            loss = loss.mean()
-            
-            # Gradient step
-            self.opt.zero_grad()
-            loss.backward()
-            self.opt.step()
-            
-            # Apply Low-Rank Decay regularization
-            if self.use_lord:
-                self.lord_opt.step()
-            
-            # Logging
-            avg_reward = rewards.mean().item()
-            postfix_dict = {'AvgRew': f"{avg_reward:.3f}", 'BestScore': f"{self.best_score:.3f}"}
-            
-            if self.use_lord and step % 100 == 0:
-                stable_rank = self.rank_monitor.compute()
-                postfix_dict['Rank'] = f"{stable_rank:.2f}"
-                self.training_history['stable_rank'].append(stable_rank)
-            
-            self.training_history['step'].append(step)
-            self.training_history['avg_reward'].append(avg_reward)
-            self.training_history['best_score'].append(self.best_score)
-            
-            pbar.set_postfix(postfix_dict)
 
-        # Save best formula
-        with open("best_meme_strategy.json", "w") as f:
-            json.dump(self.best_formula, f)
-        
-        # Save training history
-        import json as js
-        with open("training_history.json", "w") as f:
-            js.dump(self.training_history, f)
-        
-        print(f"\n✓ Training completed!")
-        print(f"  Best score: {self.best_score:.4f}")
-        print(f"  Best formula: {self.best_formula}")
+def fit_ridge(design, target, strength):
+    if design.device.type != "cuda":
+        raise RuntimeError("Training requires CUDA")
+    if not torch.isfinite(design).all() or not torch.isfinite(target).all() or strength <= 0:
+        raise ValueError("Invalid ridge training inputs")
+    gram = design.T @ design / len(target)
+    rhs = design.T @ target / len(target)
+    penalty = torch.eye(gram.shape[0], device=design.device, dtype=design.dtype) * strength
+    penalty[-1, -1] = 0
+    return torch.linalg.solve(gram + penalty, rhs)
+
+
+def build_candidates(data, train_end):
+    x = torch.tensor(data.features, dtype=torch.float64, device="cuda")
+    mean = x[:train_end].mean(dim=(0, 1))
+    std = x[:train_end].std(dim=(0, 1)).clamp_min(1e-6)
+    z = ((x - mean) / std).clamp(-5, 5)
+    z = torch.cat((z, torch.ones_like(z[..., :1])), dim=-1)
+    candidates = []
+    for horizon in (6, 24, 72):
+        end = train_end - horizon - 1
+        locations = data.indices[:end]
+        target = data.opens[locations + 1 + horizon] / data.opens[locations + 1] - 1
+        y = torch.tensor(target, dtype=torch.float64, device="cuda").reshape(-1)
+        design = z[:end].reshape(-1, z.shape[-1])
+        for strength in (0.01, 0.1, 1.0, 10.0):
+            weights = fit_ridge(design, y, strength)
+            prediction = z @ weights
+            scale = prediction[:end].std().clamp_min(1e-6)
+            prediction = prediction / scale
+            for threshold in (0.0, 0.5, 1.0):
+                candidates.append({
+                    "name": f"ridge_h{horizon}_l{strength}_t{threshold}",
+                    "prediction": prediction,
+                    "threshold": threshold,
+                    "parameters": {"weights": weights.tolist(), "prediction_scale": scale.item(), "horizon": horizon, "ridge": strength},
+                })
+    for i, window in enumerate((6, 24, 72, 180)):
+        candidates.append({"name": f"momentum_{window}", "prediction": x[..., i], "threshold": 0.0, "parameters": {"feature": FEATURE_NAMES[i]}})
+    candidates.append({"name": "trend_combination", "prediction": x[..., 4:7].mean(dim=-1), "threshold": 0.0, "parameters": {"features": list(FEATURE_NAMES[4:7]), "weights": [1 / 3] * 3}})
+    candidates.append({"name": "cash", "prediction": torch.zeros_like(x[..., 0]), "threshold": 0.0, "parameters": {}})
+    return candidates, mean, std
+
+
+def write_report(report, directory):
+    test = report["test"]
+    rows = [
+        "# Binance CUDA factor research",
+        "",
+        f"Data: {report['data_start']} to {report['data_end']} (UTC signal timestamps).",
+        f"Selected on validation only: {report['selected']['name']}.",
+        "",
+        "| Metric | Held-out test |",
+        "|---|---:|",
+        f"| Net return | {test['net_return']:.2%} |",
+        f"| Maximum drawdown | {test['max_drawdown']:.2%} |",
+        f"| Daily Sharpe (365 days) | {test['daily_sharpe']:.3f} |",
+        f"| PnL on 10,000 USDT | {report['test_pnl_usdt']:+.2f} USDT |",
+        f"| Buy and hold return | {report['test_buy_and_hold']['net_return']:.2%} |",
+        f"| Double-cost return | {report['test_double_cost']['net_return']:.2%} |",
+        "",
+        "| Symbol | Test net return |",
+        "|---|---:|",
+    ]
+    rows.extend(f"| {symbol} | {value:.2%} |" for symbol, value in zip(SYMBOLS, test["asset_returns"]))
+    rows.extend([
+        "",
+        "Spot long/cash only, no leverage. Three independent sleeves start with equal capital.",
+        "Signals use closed candles; entry at next open; daily decisions held for six 4h bars.",
+        "Assumed one-way fee 10 bp plus slippage 2 bp, including final liquidation.",
+        "2023–2024 training, 2025 validation, 2026 held out. One boundary bar is purged.",
+        "42 candidates were compared on validation; test outcomes did not choose parameters.",
+        "The cash candidate can win. Positive backtest PnL is not a guarantee of future profit.",
+        "No account-specific fees, market-impact calibration, live order execution or forward paper trading were tested.",
+        "",
+    ])
+    (directory / "report.md").write_text("\n".join(rows), encoding="utf-8")
+
+
+def run(data_dir, output_dir):
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA-enabled PyTorch is required")
+    if output_dir.exists():
+        raise FileExistsError("Use a new output directory to preserve the prior experiment")
+    started = time.perf_counter()
+    data = load_data(data_dir)
+    dates = data.dates
+    train_end = int(dates.searchsorted(pd.Timestamp("2025-01-01", tz="UTC")))
+    validation_end = int(dates.searchsorted(pd.Timestamp("2026-01-01", tz="UTC")))
+    if min(train_end, validation_end - train_end, len(dates) - validation_end) < 180:
+        raise ValueError("Each split must contain at least 180 bars")
+    candidates, mean, std = build_candidates(data, train_end)
+    returns = torch.tensor(data.returns, dtype=torch.float64, device="cuda")
+    selection = []
+    for candidate in candidates:
+        prediction, threshold = candidate["prediction"], candidate["threshold"]
+        train = backtest(prediction[:train_end - 1], returns[:train_end - 1], threshold)
+        validation = backtest(prediction[train_end:validation_end - 1], returns[train_end:validation_end - 1], threshold)
+        selection.append({"name": candidate["name"], "train": summarize(train), "validation": summarize(validation)})
+    best = max(range(len(candidates)), key=lambda i: selection[i]["validation"]["fitness"])
+    chosen = candidates[best]
+    lock = {
+        "name": chosen["name"], "parameters": chosen["parameters"], "threshold": chosen["threshold"],
+        "mean": mean.tolist(), "std": std.tolist(), "features": list(FEATURE_NAMES), "symbols": SYMBOLS,
+        "rebalance_bars": 6, "selection": "maximum validation log equity minus half max drawdown",
+        "candidate_count": len(candidates), "data_sha256": data.hashes,
+    }
+    output_dir.mkdir(parents=True)
+    model_path = output_dir / "selected_model.json"
+    model_path.write_text(json.dumps(lock, indent=2, allow_nan=False), encoding="utf-8")
+    prediction = chosen["prediction"][validation_end:]
+    test_returns = returns[validation_end:]
+    test = backtest(prediction, test_returns, chosen["threshold"])
+    stress = backtest(prediction, test_returns, chosen["threshold"], cost=0.0024)
+    baseline = backtest(torch.ones_like(test_returns), test_returns)
+    curve = pd.DataFrame({
+        "signal_time": dates[validation_end:],
+        "return_end_time": dates[validation_end:] + pd.Timedelta(hours=8),
+        "equity": test["equity"].cpu().numpy(),
+        "buy_hold_equity": baseline["equity"].cpu().numpy(),
+    })
+    for i, symbol in enumerate(SYMBOLS):
+        curve[f"{symbol}_equity"] = test["asset_equity"][:, i].cpu().numpy()
+        curve[f"{symbol}_position"] = test["position"][:, i].cpu().numpy()
+    curve.to_csv(output_dir / "test_equity.csv", index=False)
+    monthly = curve.set_index("return_end_time")["equity"].resample("ME").last()
+    monthly_return = monthly / monthly.shift(1, fill_value=1.0) - 1
+    report = {
+        "symbols": SYMBOLS, "source": "Binance Spot /api/v3/klines", "sha256": data.hashes,
+        "torch": torch.__version__, "gpu": torch.cuda.get_device_name(),
+        "data_start": str(dates[0]), "data_end": str(dates[-1]), "raw_rows_per_symbol": data.raw_rows,
+        "rows_per_symbol_after_warmup": len(dates),
+        "split": {"train_last_signal": str(dates[train_end - 2]), "validation_first_signal": str(dates[train_end]), "validation_last_signal": str(dates[validation_end - 2]), "test_first_signal": str(dates[validation_end])},
+        "assumptions": {"market": "spot long/cash, no leverage", "allocation": "three independent equal-initial-capital sleeves", "one_way_fee_bps": 10, "one_way_slippage_bps": 2, "initial_capital_usdt": 10000},
+        "selected": lock, "selected_model_sha256": hashlib.sha256(model_path.read_bytes()).hexdigest(),
+        "candidates_train_validation": selection,
+        "test": summarize(test), "test_double_cost": summarize(stress), "test_buy_and_hold": summarize(baseline),
+        "test_monthly_returns": {str(key): value for key, value in monthly_return.items()},
+        "test_pnl_usdt": test["net_return"].item() * 10000,
+        "passed_positive_test_pnl": bool(test["net_return"].item() > 0),
+        "elapsed_seconds": time.perf_counter() - started,
+    }
+    (output_dir / "report.json").write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
+    write_report(report, output_dir)
+    print(json.dumps({key: report[key] for key in ("test", "test_double_cost", "test_buy_and_hold", "test_pnl_usdt", "elapsed_seconds")}, indent=2))
+    print("Selected:", chosen["name"])
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data-dir", type=Path, default=DATA_DIR)
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "research" / "binance_20261023")
+    args = parser.parse_args()
+    run(args.data_dir, args.output_dir)
 
 
 if __name__ == "__main__":
-    eng = AlphaEngine(use_lord_regularization=True)
-    eng.train()
+    main()

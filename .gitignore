@@ -1,58 +1,17 @@
-# Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
-*$py.class
-
-# C extensions
-*.so
-
-# Distribution / packaging
-.Python
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-logs/
-parts/
-sdist/
-tmp/
-var/
-wheels/
-*.egg-info/
-.installed.cfg
-*.egg
-
-# Virtual environments
-venv/
-env/
-ENV/
 .venv/
-
-# IDE
-.vscode/
-.cursor/
-.idea/
-*.swp
-*.swo
-*~
-
-# Environment variables
-.env
-.env.local
-
-# Testing
+venv/
+.cuda-check/
 .pytest_cache/
 .coverage
 htmlcov/
-.tox/
-
-# Jupyter Notebook
-.ipynb_checkpoints
-
-# OS
+.env
+.env.*
+!.env.example
+.vscode/
+.idea/
+*.log
+*.tmp
 .DS_Store
 Thumbs.db
