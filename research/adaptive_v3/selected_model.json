@@ -1,0 +1,88 @@
+{
+  "config": {
+    "feature": "trend_30d",
+    "direction": 1,
+    "entry": 0.5,
+    "exit": 0.0,
+    "stop": 0.2,
+    "entry_interval": 6,
+    "threshold": 0.5,
+    "horizon": 1
+  },
+  "validation": {
+    "score": 0.16343874356573695,
+    "positive_folds": 4,
+    "folds": [
+      {
+        "net_return": 0.2784837123562869,
+        "max_drawdown": 0.1779645042522957,
+        "daily_sharpe": 1.6599896285812392,
+        "fitness": 0.15669252389087707,
+        "asset_returns": [
+          0.0972439562837546,
+          0.12050973010026023,
+          0.6176974506848458
+        ],
+        "one_way_trades": 20.0,
+        "exposure": 0.41490986862205925
+      },
+      {
+        "net_return": 0.0870246223350275,
+        "max_drawdown": 0.14790427762155112,
+        "daily_sharpe": 0.742436201306389,
+        "fitness": 0.00949212071391188,
+        "asset_returns": [
+          0.29469732721614905,
+          0.07263550386810635,
+          -0.10625896407917246
+        ],
+        "one_way_trades": 18.0,
+        "exposure": 0.3792686612269568
+      },
+      {
+        "net_return": 0.11199317041846935,
+        "max_drawdown": 0.0854916288135481,
+        "daily_sharpe": 1.1087647495635942,
+        "fitness": 0.06340823969274662,
+        "asset_returns": [
+          0.04001269407931818,
+          0.26676266151986683,
+          0.029204155656223474
+        ],
+        "one_way_trades": 8.0,
+        "exposure": 0.19016897081413212
+      },
+      {
+        "net_return": 0.2720551934168598,
+        "max_drawdown": 0.1289965609109417,
+        "daily_sharpe": 1.8070833731799685,
+        "fitness": 0.17613557457208553,
+        "asset_returns": [
+          -0.1571959561988635,
+          0.4356916909818127,
+          0.5376698454676307
+        ],
+        "one_way_trades": 14.0,
+        "exposure": 0.3457237836204291
+      }
+    ]
+  },
+  "monthly_fits": [],
+  "features": [
+    "momentum_1d",
+    "momentum_4d",
+    "momentum_12d",
+    "momentum_30d",
+    "trend_4d",
+    "trend_12d",
+    "trend_30d",
+    "reversal_1d",
+    "volume_pressure",
+    "taker_pressure"
+  ],
+  "symbols": [
+    "BTCUSDT",
+    "ETHUSDT",
+    "BNBUSDT"
+  ]
+}

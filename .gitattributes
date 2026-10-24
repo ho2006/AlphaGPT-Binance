@@ -1,2 +1,2 @@
-data/binance/*.json -text
+data/**/*.json -text whitespace=cr-at-eol
 research/** -text whitespace=cr-at-eol

@@ -1,0 +1,12 @@
+{
+  "status": "failed",
+  "generation": 384,
+  "generations": 1536,
+  "fraction": 0.39285714285714285,
+  "evaluations": 6488064,
+  "feature_group": "reversal",
+  "seed": 47,
+  "updated_at": "2026-10-24T00:22:52.248185+00:00",
+  "elapsed_seconds": 58.615526699999464,
+  "error": "[WinError 5] Access is denied: 'research\\\\daily_1536\\\\progress.json.tmp' -> 'research\\\\daily_1536\\\\progress.json'"
+}

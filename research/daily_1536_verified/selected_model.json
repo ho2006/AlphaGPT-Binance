@@ -1,0 +1,24 @@
+{
+  "family": "daily",
+  "config": {
+    "cash": true,
+    "threshold": 0.0,
+    "horizon": 6
+  },
+  "features": [],
+  "symbols": [
+    "BTCUSDT",
+    "ETHUSDT",
+    "BNBUSDT"
+  ],
+  "validation": {
+    "score": 0.0,
+    "positive_folds": 0,
+    "folds": []
+  },
+  "data_sha256": {
+    "BTCUSDT": "e677e4f3bd84a65e51d135920a830cd68bcd205e5e643a463aeb8684b902c3b2",
+    "ETHUSDT": "2a1dfa012ec949bbd0adac2f999d8ee0f23f91ea47cfe8bdf1834f88ceabb823",
+    "BNBUSDT": "54a743a7c711c710375adbb21dfaa1edd6beecda9b26d076660c7dc84f7876d7"
+  }
+}

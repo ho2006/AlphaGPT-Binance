@@ -1,0 +1,58 @@
+{
+  "family": "daily",
+  "training": "2021-2023; six half-year folds",
+  "validation": "2024H1, 2024H2, 2025H1, 2025H2; all six UTC phases",
+  "exploration": "2026 was already inspected; all outcomes remain exploratory",
+  "optimizer": "CUDA FP64 cross entropy method",
+  "checkpoints": [
+    128,
+    512,
+    1536
+  ],
+  "population": 512,
+  "seeds": [
+    11,
+    29,
+    47
+  ],
+  "groups": [
+    "baseline",
+    "dedup",
+    "reversal",
+    "flow",
+    "volume",
+    "risk",
+    "compact"
+  ],
+  "rebalance_bars": 6,
+  "training_phases": [
+    0,
+    2,
+    4
+  ],
+  "target_daily_one_way_trades": 1.0,
+  "activity_penalty": 0.15,
+  "activity_definition": "portfolio position changes including entry but excluding synthetic final liquidation",
+  "training_objective": "mean plus worst half-year daily log-equity-minus-half-drawdown, phase averaged, minus activity-distance penalty",
+  "selection": "phase-averaged validation mean log return + worst fold mean log return - 0.5 worst fold mean 4h drawdown - 0.15 activity distance; cash if score <= 0",
+  "one_way_cost": 0.0012,
+  "data_sha256": {
+    "BTCUSDT": "e677e4f3bd84a65e51d135920a830cd68bcd205e5e643a463aeb8684b902c3b2",
+    "ETHUSDT": "2a1dfa012ec949bbd0adac2f999d8ee0f23f91ea47cfe8bdf1834f88ceabb823",
+    "BNBUSDT": "54a743a7c711c710375adbb21dfaa1edd6beecda9b26d076660c7dc84f7876d7"
+  },
+  "data_start": "2021-01-31 04:00:00+00:00",
+  "data_end": "2026-10-22 12:00:00+00:00",
+  "raw_rows_per_symbol": 12726,
+  "torch": "2.9.1+cu130",
+  "gpu": "NVIDIA GeForce RTX 5060 Ti",
+  "source_sha256": {
+    "model_core\\adaptive.py": "8b6d21abc53f22a264427b230531e8d721c805f5d84616d67a8e5a121bc6da31",
+    "model_core\\backtest.py": "47e60a82fa927e212230d8f67a0786a3b8e9fee2799f87051b250c1bd1fee578",
+    "model_core\\config.py": "8d28b0dbda4d29d85399cc8aaf119922ab09c8e33f2a11be2423e67c6b8ece21",
+    "model_core\\daily.py": "231000bd009c70c8b7a672a5d45e26c7a9747bb3477895b67aeae1bf461ad3ba",
+    "model_core\\data_loader.py": "c074da6dd44bd3e7466156bdd30c18f81e02ba0edd9084f5de55aa685c83689b",
+    "model_core\\engine.py": "809556b0a8f901508911023492756459789c4f2a48f6cf14ab2dfb405ecef9c7",
+    "model_core\\factors.py": "0a4a24bb42afea9965d2e95ad79c6a6eb65dd68e63f98c061836ab83179b4e87"
+  }
+}

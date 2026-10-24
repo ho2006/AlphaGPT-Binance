@@ -47,6 +47,17 @@ class DataTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_rows(rows, "BTCUSDT", 4 * INTERVAL_MS)
 
+    def test_shortened_closed_candle_and_timestamp_bounds(self):
+        rows = sample_rows(3)
+        rows[-1][6] = rows[-1][0] + 1
+        self.assertEqual(len(validate_rows(rows, "BTCUSDT", 3 * INTERVAL_MS)), 3)
+        with self.assertRaises(ValueError):
+            validate_rows(rows, "BTCUSDT", rows[-1][6] + 1)
+        for timestamp in (rows[-1][0] - 1, rows[-1][0] + INTERVAL_MS):
+            rows[-1][6] = timestamp
+            with self.assertRaises(ValueError):
+                validate_rows(rows, "BTCUSDT", 3 * INTERVAL_MS)
+
     def test_loader_next_open_alignment(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
@@ -57,6 +68,7 @@ class DataTests(unittest.TestCase):
         i = data.indices[0]
         expected = rows[i + 2][1] / rows[i + 1][1] - 1
         np.testing.assert_allclose(data.returns[0], [expected] * 3)
+        np.testing.assert_allclose(data.closes[0], [rows[i][4]] * 3)
         self.assertEqual(len(data.features), 1018)
         self.assertEqual(len(data.hashes), 3)
 

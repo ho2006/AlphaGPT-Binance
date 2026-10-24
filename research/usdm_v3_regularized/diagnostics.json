@@ -1,0 +1,147 @@
+{
+  "validation_folds": [
+    {
+      "net_return": [
+        0.17656371719233688
+      ],
+      "max_drawdown": [
+        0.13998051527229272
+      ],
+      "daily_trade_rate": [
+        0.8524289642529789
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    {
+      "net_return": [
+        0.04964030417731635
+      ],
+      "max_drawdown": [
+        0.11014355515301022
+      ],
+      "daily_trade_rate": [
+        0.7017225747960109
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    {
+      "net_return": [
+        0.03052336768977648
+      ],
+      "max_drawdown": [
+        0.11711387397435069
+      ],
+      "daily_trade_rate": [
+        0.8571428571428571
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    {
+      "net_return": [
+        0.07713582373768202
+      ],
+      "max_drawdown": [
+        0.09916994452339778
+      ],
+      "daily_trade_rate": [
+        0.8485947416137806
+      ],
+      "liquidations": [
+        0
+      ]
+    }
+  ],
+  "exploration_phases": [
+    {
+      "net_return": [
+        0.1337189095407716
+      ],
+      "max_drawdown": [
+        0.10693514385673031
+      ],
+      "daily_trade_rate": [
+        0.8857466063348416
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    {
+      "net_return": [
+        0.06589342202417647
+      ],
+      "max_drawdown": [
+        0.14352667338196057
+      ],
+      "daily_trade_rate": [
+        0.8047538200339558
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    {
+      "net_return": [
+        0.04637279616562706
+      ],
+      "max_drawdown": [
+        0.14581155967432402
+      ],
+      "daily_trade_rate": [
+        0.8799546998867497
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    {
+      "net_return": [
+        0.06150907895705604
+      ],
+      "max_drawdown": [
+        0.1532718473484289
+      ],
+      "daily_trade_rate": [
+        1.2
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    {
+      "net_return": [
+        0.07793723037712619
+      ],
+      "max_drawdown": [
+        0.12007626301989593
+      ],
+      "daily_trade_rate": [
+        0.9897959183673469
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    {
+      "net_return": [
+        0.09827933965791225
+      ],
+      "max_drawdown": [
+        0.1407013288896526
+      ],
+      "daily_trade_rate": [
+        0.8474191718661372
+      ],
+      "liquidations": [
+        0
+      ]
+    }
+  ],
+  "selection_changed": false
+}

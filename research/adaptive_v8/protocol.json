@@ -1,0 +1,30 @@
+{
+  "grid": {
+    "training": "available history before 2024",
+    "optimizer": "cross entropy method",
+    "population": 256,
+    "generations": 24,
+    "elite": 32,
+    "hold": [
+      6,
+      18,
+      42,
+      72
+    ],
+    "seed": [
+      11,
+      29,
+      47
+    ],
+    "balanced_training_folds": true
+  },
+  "validation": "2024H1, 2024H2, 2025H1, 2025H2",
+  "selection": "min fold log return + mean fold log return - 0.5 max drawdown",
+  "exploration": "2026 was already inspected and is not a new holdout",
+  "one_way_cost": 0.0012,
+  "data_sha256": {
+    "BTCUSDT": "e677e4f3bd84a65e51d135920a830cd68bcd205e5e643a463aeb8684b902c3b2",
+    "ETHUSDT": "2a1dfa012ec949bbd0adac2f999d8ee0f23f91ea47cfe8bdf1834f88ceabb823",
+    "BNBUSDT": "54a743a7c711c710375adbb21dfaa1edd6beecda9b26d076660c7dc84f7876d7"
+  }
+}

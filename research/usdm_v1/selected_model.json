@@ -1,0 +1,21 @@
+{
+  "market": "binance_usdm",
+  "config": {
+    "cash": true,
+    "score": 0,
+    "threshold": 0.5
+  },
+  "data_sha256": {
+    "BTCUSDT": "fa0f979271eebb5dc2a1e8138b57af9276f8e0771598807fff0db731db43b513",
+    "ETHUSDT": "70e7da42f5b2f55cb60671a14b84161579fda37760ce789460635aacc3813fbd",
+    "BNBUSDT": "64047e4c102b5a7b152d348c9b5a1f737037136614dcc25c47128e138dbb39a0",
+    "BTCUSDT_mark": "edda3d6f7d325374fb1bc47115ace0b8eaa578eced29b1f258944d2c7662c7f1",
+    "BTCUSDT_funding": "feb81d50ad9dad33e5b212c2842b0d20d1b8c191d417cc7ba681cf32e63fd71b",
+    "ETHUSDT_mark": "b3103d7ec2c459034594f062420e218c4b3296255cb5b3eae81ac558d71665c3",
+    "ETHUSDT_funding": "8b72b858de724c234ab1bf97207e9f377eafd7d7ce0b720d76a966cd319a25a3",
+    "BNBUSDT_mark": "56dc7360c06a7c0d326d97edbf53a20648e98781e91bd318cf10054dfcf32e69",
+    "BNBUSDT_funding": "57012292ec0b607963482382842edfa8958d8bc2933aaeba3116a61e145cfc02"
+  },
+  "allocation": 0.5,
+  "hold": 6
+}

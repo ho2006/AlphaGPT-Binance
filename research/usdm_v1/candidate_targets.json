@@ -1,0 +1,18 @@
+{
+  "research_candidate_only": true,
+  "source": "research\\usdm_v1",
+  "result": {
+    "net_return": [
+      0.1328208568734779
+    ],
+    "max_drawdown": [
+      0.11772100182229028
+    ],
+    "daily_trade_rate": [
+      0.8585972850678733
+    ],
+    "liquidations": [
+      0
+    ]
+  }
+}

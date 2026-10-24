@@ -1,0 +1,132 @@
+{
+  "purpose": "Sensitivity only; these outcomes do not change the selected parameters",
+  "phase_offsets": [
+    {
+      "offset_bars": 0,
+      "net_return": 0.0
+    },
+    {
+      "offset_bars": 1,
+      "net_return": 0.0
+    },
+    {
+      "offset_bars": 2,
+      "net_return": 0.0
+    },
+    {
+      "offset_bars": 3,
+      "net_return": 0.0
+    },
+    {
+      "offset_bars": 4,
+      "net_return": 0.0
+    },
+    {
+      "offset_bars": 5,
+      "net_return": 0.0
+    }
+  ],
+  "phase_positive_count": 0,
+  "phase_median_return": 0.0,
+  "one_bar_execution_delay": {
+    "net_return": 0.0,
+    "max_drawdown": 0.0,
+    "daily_sharpe": 0.0,
+    "fitness": 0.0,
+    "asset_returns": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "one_way_trades": 0.0,
+    "exposure": 0.0
+  },
+  "neighbor_holds": [
+    {
+      "hold": 1,
+      "net_return": 0.0,
+      "max_drawdown": 0.0,
+      "daily_sharpe": 0.0,
+      "fitness": 0.0,
+      "asset_returns": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "one_way_trades": 0.0,
+      "exposure": 0.0
+    },
+    {
+      "hold": 6,
+      "net_return": 0.0,
+      "max_drawdown": 0.0,
+      "daily_sharpe": 0.0,
+      "fitness": 0.0,
+      "asset_returns": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "one_way_trades": 0.0,
+      "exposure": 0.0
+    },
+    {
+      "hold": 12,
+      "net_return": 0.0,
+      "max_drawdown": 0.0,
+      "daily_sharpe": 0.0,
+      "fitness": 0.0,
+      "asset_returns": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "one_way_trades": 0.0,
+      "exposure": 0.0
+    }
+  ],
+  "threshold_sensitivity": [
+    {
+      "threshold": -0.25,
+      "net_return": -0.14508962653514157,
+      "max_drawdown": 0.4532781316951834,
+      "daily_sharpe": -0.15478626404156026,
+      "fitness": -0.3833977077445258,
+      "asset_returns": [
+        -0.0745290447234156,
+        -0.20084156873600278,
+        -0.15989826614600633
+      ],
+      "one_way_trades": 6.0,
+      "exposure": 1.0
+    },
+    {
+      "threshold": 0.0,
+      "net_return": 0.0,
+      "max_drawdown": 0.0,
+      "daily_sharpe": 0.0,
+      "fitness": 0.0,
+      "asset_returns": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "one_way_trades": 0.0,
+      "exposure": 0.0
+    },
+    {
+      "threshold": 0.25,
+      "net_return": 0.0,
+      "max_drawdown": 0.0,
+      "daily_sharpe": 0.0,
+      "fitness": 0.0,
+      "asset_returns": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "one_way_trades": 0.0,
+      "exposure": 0.0
+    }
+  ]
+}

@@ -1,0 +1,276 @@
+{
+  "purpose": "Sensitivity only; these outcomes do not change the selected parameters",
+  "phase_offsets": [
+    {
+      "offset_bars": 0,
+      "net_return": 0.059089811248550284
+    },
+    {
+      "offset_bars": 1,
+      "net_return": 0.018651702528152736
+    },
+    {
+      "offset_bars": 2,
+      "net_return": 0.06160176895421032
+    },
+    {
+      "offset_bars": 3,
+      "net_return": 0.06919809310403613
+    },
+    {
+      "offset_bars": 4,
+      "net_return": 0.07151085766562493
+    },
+    {
+      "offset_bars": 5,
+      "net_return": 0.050706861211792686
+    },
+    {
+      "offset_bars": 6,
+      "net_return": 0.1380186690577807
+    },
+    {
+      "offset_bars": 7,
+      "net_return": 0.1127918985300218
+    },
+    {
+      "offset_bars": 8,
+      "net_return": 0.05328380323215631
+    },
+    {
+      "offset_bars": 9,
+      "net_return": 0.08270896635579383
+    },
+    {
+      "offset_bars": 10,
+      "net_return": 0.09897394815263039
+    },
+    {
+      "offset_bars": 11,
+      "net_return": -0.008277430252364049
+    },
+    {
+      "offset_bars": 12,
+      "net_return": -0.04076291181254654
+    },
+    {
+      "offset_bars": 13,
+      "net_return": 0.004179670818152292
+    },
+    {
+      "offset_bars": 14,
+      "net_return": -0.004501113147790892
+    },
+    {
+      "offset_bars": 15,
+      "net_return": 0.033016087332823574
+    },
+    {
+      "offset_bars": 16,
+      "net_return": -0.012405718308073022
+    },
+    {
+      "offset_bars": 17,
+      "net_return": -0.028926392227953457
+    },
+    {
+      "offset_bars": 18,
+      "net_return": -0.0006500777219167198
+    },
+    {
+      "offset_bars": 19,
+      "net_return": 0.01869833844410773
+    },
+    {
+      "offset_bars": 20,
+      "net_return": -0.03374138364154655
+    },
+    {
+      "offset_bars": 21,
+      "net_return": -0.05976782209361309
+    },
+    {
+      "offset_bars": 22,
+      "net_return": -0.09104887897546088
+    },
+    {
+      "offset_bars": 23,
+      "net_return": -0.1106931408915387
+    },
+    {
+      "offset_bars": 24,
+      "net_return": -0.11251220940299245
+    },
+    {
+      "offset_bars": 25,
+      "net_return": -0.06682616531423613
+    },
+    {
+      "offset_bars": 26,
+      "net_return": 0.03600534208171391
+    },
+    {
+      "offset_bars": 27,
+      "net_return": -0.041420208929180524
+    },
+    {
+      "offset_bars": 28,
+      "net_return": -0.006802242597994557
+    },
+    {
+      "offset_bars": 29,
+      "net_return": -0.0757328300424076
+    },
+    {
+      "offset_bars": 30,
+      "net_return": -0.009054461447753126
+    },
+    {
+      "offset_bars": 31,
+      "net_return": -0.02981319803278415
+    },
+    {
+      "offset_bars": 32,
+      "net_return": -0.05200596932154278
+    },
+    {
+      "offset_bars": 33,
+      "net_return": -0.035889358628599655
+    },
+    {
+      "offset_bars": 34,
+      "net_return": 0.0502554091387446
+    },
+    {
+      "offset_bars": 35,
+      "net_return": 0.023476772933515022
+    },
+    {
+      "offset_bars": 36,
+      "net_return": 0.0138870791623813
+    },
+    {
+      "offset_bars": 37,
+      "net_return": -0.1247384070152906
+    },
+    {
+      "offset_bars": 38,
+      "net_return": 0.09138221361096655
+    },
+    {
+      "offset_bars": 39,
+      "net_return": 0.07360816687302618
+    },
+    {
+      "offset_bars": 40,
+      "net_return": -0.015404928819578223
+    },
+    {
+      "offset_bars": 41,
+      "net_return": 0.022612176801007244
+    }
+  ],
+  "phase_positive_count": 21,
+  "phase_median_return": 0.0017647965481177863,
+  "one_bar_execution_delay": {
+    "net_return": 0.05265029212023142,
+    "max_drawdown": 0.12797424432864057,
+    "daily_sharpe": 0.4073044839351776,
+    "fitness": -0.012676050420568033,
+    "asset_returns": [
+      -0.00346561700429171,
+      0.006681270540408901,
+      0.15473522282457752
+    ],
+    "one_way_trades": 38.0,
+    "exposure": 0.3800904977375566
+  },
+  "neighbor_holds": [
+    {
+      "hold": 36,
+      "net_return": -0.012220137368126549,
+      "max_drawdown": 0.14821432575204418,
+      "daily_sharpe": -0.009239881605972732,
+      "fitness": -0.08640258003771518,
+      "asset_returns": [
+        -0.05199601544645727,
+        0.034395263191375536,
+        -0.019059659849297805
+      ],
+      "one_way_trades": 40.0,
+      "exposure": 0.31900452488687786
+    },
+    {
+      "hold": 42,
+      "net_return": 0.059089811248550284,
+      "max_drawdown": 0.13298549525797254,
+      "daily_sharpe": 0.44348430496675756,
+      "fitness": -0.009082877005536165,
+      "asset_returns": [
+        -0.00212719956597085,
+        -0.009638563885509432,
+        0.18903519719713113
+      ],
+      "one_way_trades": 38.0,
+      "exposure": 0.3800904977375566
+    },
+    {
+      "hold": 48,
+      "net_return": -0.0483958209570845,
+      "max_drawdown": 0.16658572223540125,
+      "daily_sharpe": -0.2213232975888939,
+      "fitness": -0.13289897008450796,
+      "asset_returns": [
+        -0.043741959984711754,
+        -0.007799457801657694,
+        -0.09364604508488372
+      ],
+      "one_way_trades": 34.0,
+      "exposure": 0.3438914027149321
+    }
+  ],
+  "threshold_sensitivity": [
+    {
+      "threshold": -0.25,
+      "net_return": 0.07540162668106065,
+      "max_drawdown": 0.13298549525797254,
+      "daily_sharpe": 0.5284075378668741,
+      "fitness": 0.006201450392156055,
+      "asset_returns": [
+        0.04047095054396754,
+        -0.009638563885509432,
+        0.19537249338472473
+      ],
+      "one_way_trades": 38.0,
+      "exposure": 0.3959276018099548
+    },
+    {
+      "threshold": 0.0,
+      "net_return": 0.059089811248550284,
+      "max_drawdown": 0.13298549525797254,
+      "daily_sharpe": 0.44348430496675756,
+      "fitness": -0.009082877005536165,
+      "asset_returns": [
+        -0.00212719956597085,
+        -0.009638563885509432,
+        0.18903519719713113
+      ],
+      "one_way_trades": 38.0,
+      "exposure": 0.3800904977375566
+    },
+    {
+      "threshold": 0.25,
+      "net_return": 0.023143319680622998,
+      "max_drawdown": 0.14875396896285298,
+      "daily_sharpe": 0.24081099490076807,
+      "fitness": -0.05149740988515268,
+      "asset_returns": [
+        0.009894613220388315,
+        -0.12949985137565,
+        0.18903519719713113
+      ],
+      "one_way_trades": 40.0,
+      "exposure": 0.3484162895927602
+    }
+  ]
+}

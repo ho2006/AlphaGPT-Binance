@@ -1,0 +1,119 @@
+{
+  "protocol": {
+    "family": "usdm",
+    "generations": 128,
+    "population": 128,
+    "market": "binance_usdm",
+    "training": "2021-2023",
+    "validation": "2024-2025",
+    "exploration": "2026 previously inspected",
+    "allocation": 0.5,
+    "cost": 0.0007,
+    "maintenance_margin_assumption": 0.01,
+    "reward": "log_equity - 0.5*DD + 0.1*max(log_equity,0)*min(trades/day,1) - 0.02*max(trades/day-1.5,0)",
+    "data_sha256": {
+      "BTCUSDT": "fa0f979271eebb5dc2a1e8138b57af9276f8e0771598807fff0db731db43b513",
+      "ETHUSDT": "70e7da42f5b2f55cb60671a14b84161579fda37760ce789460635aacc3813fbd",
+      "BNBUSDT": "64047e4c102b5a7b152d348c9b5a1f737037136614dcc25c47128e138dbb39a0",
+      "BTCUSDT_mark": "edda3d6f7d325374fb1bc47115ace0b8eaa578eced29b1f258944d2c7662c7f1",
+      "BTCUSDT_funding": "feb81d50ad9dad33e5b212c2842b0d20d1b8c191d417cc7ba681cf32e63fd71b",
+      "ETHUSDT_mark": "b3103d7ec2c459034594f062420e218c4b3296255cb5b3eae81ac558d71665c3",
+      "ETHUSDT_funding": "8b72b858de724c234ab1bf97207e9f377eafd7d7ce0b720d76a966cd319a25a3",
+      "BNBUSDT_mark": "56dc7360c06a7c0d326d97edbf53a20648e98781e91bd318cf10054dfcf32e69",
+      "BNBUSDT_funding": "57012292ec0b607963482382842edfa8958d8bc2933aaeba3116a61e145cfc02"
+    },
+    "source_sha256": "c664308ec290276ac03022531e2737a76d1102e5edb4efbba5b58cce2e03bfad"
+  },
+  "selected": {
+    "cash": true,
+    "score": 0,
+    "threshold": 0.5
+  },
+  "best_active_candidate": {
+    "group": "dedup",
+    "threshold": 0.75,
+    "seed": 11,
+    "step": 128,
+    "train_score": 0.20938507414763563,
+    "score": -0.01841707248582161,
+    "daily_trade_rate": 0.932128599695125,
+    "features": [
+      "momentum_1d",
+      "momentum_4d",
+      "momentum_12d",
+      "momentum_30d",
+      "trend_4d",
+      "trend_12d",
+      "trend_30d",
+      "volume_pressure",
+      "taker_pressure",
+      "known_funding"
+    ],
+    "mean": [
+      0.0342346847184749,
+      0.07626840717157815,
+      0.13994769580249802,
+      0.22549786007214792,
+      0.022125621323093755,
+      0.045667152833232486,
+      0.0730404447856469,
+      -0.004515204097573159,
+      -0.010754542072695186,
+      0.07353746086412023
+    ],
+    "std": [
+      1.0339196928448953,
+      1.0488646490427593,
+      1.0915132700350874,
+      1.126924074082891,
+      0.5822400703973893,
+      0.6155656637001253,
+      0.6253798668310131,
+      1.4625854508963383,
+      0.023734885073444553,
+      0.3338804511357632
+    ],
+    "weights": [
+      0.10518698312842563,
+      -0.5128999260694357,
+      1.7004623347051226,
+      1.9362332053226898,
+      1.2299825745909274,
+      0.21502049421416256,
+      0.6858467634053589,
+      0.009643480617863003,
+      0.3260629066822913,
+      -1.6264105619326943,
+      -0.8097582176487325
+    ]
+  },
+  "exploration_2026": {
+    "net_return": [
+      0.0
+    ],
+    "max_drawdown": [
+      0.0
+    ],
+    "daily_trade_rate": [
+      0.0
+    ],
+    "liquidations": [
+      0
+    ]
+  },
+  "double_cost": {
+    "net_return": [
+      0.0
+    ],
+    "max_drawdown": [
+      0.0
+    ],
+    "daily_trade_rate": [
+      0.0
+    ],
+    "liquidations": [
+      0
+    ]
+  },
+  "elapsed_seconds": 27.682322799999383
+}
