@@ -1,0 +1,3122 @@
+[
+  {
+    "id": "slow_k1_seed11",
+    "kind": "slow",
+    "cycles": 1,
+    "seed": 11,
+    "threshold": 0.0014,
+    "validation_score": 13.81065091770262,
+    "validation": {
+      "daily_sharpe": [
+        13.816043377109745
+      ],
+      "annual_round_trips": [
+        573.5714111328125
+      ],
+      "annual_one_way_trades": [
+        1147.142857142857
+      ],
+      "round_trips": [
+        11
+      ],
+      "net_return": [
+        0.04117884713305675
+      ],
+      "max_drawdown": [
+        0.010784918814247146
+      ],
+      "daily_trade_rate": [
+        2.714285714285714
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    "threshold_trials": [
+      {
+        "score": 13.81065091770262,
+        "threshold": 0.0014,
+        "metrics": {
+          "daily_sharpe": [
+            13.816043377109745
+          ],
+          "annual_round_trips": [
+            573.5714111328125
+          ],
+          "annual_one_way_trades": [
+            1147.142857142857
+          ],
+          "round_trips": [
+            11
+          ],
+          "net_return": [
+            0.04117884713305675
+          ],
+          "max_drawdown": [
+            0.010784918814247146
+          ],
+          "daily_trade_rate": [
+            2.714285714285714
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 13.604600362357788,
+        "threshold": 0.0028,
+        "metrics": {
+          "daily_sharpe": [
+            13.60971482380172
+          ],
+          "annual_round_trips": [
+            521.4285888671875
+          ],
+          "annual_one_way_trades": [
+            1042.857142857143
+          ],
+          "round_trips": [
+            10
+          ],
+          "net_return": [
+            0.041286054125459604
+          ],
+          "max_drawdown": [
+            0.010228922887864034
+          ],
+          "daily_trade_rate": [
+            2.4285714285714284
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 8.490238937024492,
+        "threshold": 0.0056,
+        "metrics": {
+          "daily_sharpe": [
+            8.494943720434996
+          ],
+          "annual_round_trips": [
+            156.42857360839844
+          ],
+          "annual_one_way_trades": [
+            312.8571428571429
+          ],
+          "round_trips": [
+            3
+          ],
+          "net_return": [
+            0.02673768192113979
+          ],
+          "max_drawdown": [
+            0.009409566821009907
+          ],
+          "daily_trade_rate": [
+            0.42857142857142855
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      }
+    ],
+    "parameters": 23,
+    "training_loss": 0.6159673929214478,
+    "elapsed_seconds": 0.5945483999967109,
+    "peak_cuda_bytes": 18462720
+  },
+  {
+    "id": "slow_k1_seed29",
+    "kind": "slow",
+    "cycles": 1,
+    "seed": 29,
+    "threshold": 0.0056,
+    "validation_score": 7.799502650571103,
+    "validation": {
+      "daily_sharpe": [
+        7.79957263786506
+      ],
+      "annual_round_trips": [
+        52.14285659790039
+      ],
+      "annual_one_way_trades": [
+        104.28571428571429
+      ],
+      "round_trips": [
+        1
+      ],
+      "net_return": [
+        0.001106310456142623
+      ],
+      "max_drawdown": [
+        0.0001399745879133718
+      ],
+      "daily_trade_rate": [
+        0.2857142857142857
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    "threshold_trials": [
+      {
+        "score": 5.921039730256653,
+        "threshold": 0.0014,
+        "metrics": {
+          "daily_sharpe": [
+            5.92626061101581
+          ],
+          "annual_round_trips": [
+            521.4285888671875
+          ],
+          "annual_one_way_trades": [
+            1042.857142857143
+          ],
+          "round_trips": [
+            10
+          ],
+          "net_return": [
+            0.015270390309889637
+          ],
+          "max_drawdown": [
+            0.010441761518313664
+          ],
+          "daily_trade_rate": [
+            2.571428571428571
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 3.3513559911211552,
+        "threshold": 0.0028,
+        "metrics": {
+          "daily_sharpe": [
+            3.356288588157138
+          ],
+          "annual_round_trips": [
+            521.4285888671875
+          ],
+          "annual_one_way_trades": [
+            1042.857142857143
+          ],
+          "round_trips": [
+            10
+          ],
+          "net_return": [
+            0.006033143661446694
+          ],
+          "max_drawdown": [
+            0.009865194071964845
+          ],
+          "daily_trade_rate": [
+            2.714285714285714
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 7.799502650571103,
+        "threshold": 0.0056,
+        "metrics": {
+          "daily_sharpe": [
+            7.79957263786506
+          ],
+          "annual_round_trips": [
+            52.14285659790039
+          ],
+          "annual_one_way_trades": [
+            104.28571428571429
+          ],
+          "round_trips": [
+            1
+          ],
+          "net_return": [
+            0.001106310456142623
+          ],
+          "max_drawdown": [
+            0.0001399745879133718
+          ],
+          "daily_trade_rate": [
+            0.2857142857142857
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      }
+    ],
+    "parameters": 23,
+    "training_loss": 0.6059762835502625,
+    "elapsed_seconds": 0.07078989999718033,
+    "peak_cuda_bytes": 18467840
+  },
+  {
+    "id": "slow_k1_seed47",
+    "kind": "slow",
+    "cycles": 1,
+    "seed": 47,
+    "threshold": 0.0014,
+    "validation_score": -1000000.0,
+    "validation": {
+      "daily_sharpe": [
+        -10.71169478963577
+      ],
+      "annual_round_trips": [
+        417.1428527832031
+      ],
+      "annual_one_way_trades": [
+        834.2857142857143
+      ],
+      "round_trips": [
+        8
+      ],
+      "net_return": [
+        -0.047879224019489186
+      ],
+      "max_drawdown": [
+        0.05599938124623771
+      ],
+      "daily_trade_rate": [
+        1.857142857142857
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    "threshold_trials": [
+      {
+        "score": -1000000.0,
+        "threshold": 0.0014,
+        "metrics": {
+          "daily_sharpe": [
+            -10.71169478963577
+          ],
+          "annual_round_trips": [
+            417.1428527832031
+          ],
+          "annual_one_way_trades": [
+            834.2857142857143
+          ],
+          "round_trips": [
+            8
+          ],
+          "net_return": [
+            -0.047879224019489186
+          ],
+          "max_drawdown": [
+            0.05599938124623771
+          ],
+          "daily_trade_rate": [
+            1.857142857142857
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": -1000000.0,
+        "threshold": 0.0028,
+        "metrics": {
+          "daily_sharpe": [
+            -10.750654146385276
+          ],
+          "annual_round_trips": [
+            312.8571472167969
+          ],
+          "annual_one_way_trades": [
+            625.7142857142858
+          ],
+          "round_trips": [
+            6
+          ],
+          "net_return": [
+            -0.03636961615856005
+          ],
+          "max_drawdown": [
+            0.04034467157085242
+          ],
+          "daily_trade_rate": [
+            1.2857142857142856
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": -1000000.0,
+        "threshold": 0.0056,
+        "metrics": {
+          "daily_sharpe": [
+            -8.749859668477304
+          ],
+          "annual_round_trips": [
+            312.8571472167969
+          ],
+          "annual_one_way_trades": [
+            625.7142857142858
+          ],
+          "round_trips": [
+            6
+          ],
+          "net_return": [
+            -0.02845571035273098
+          ],
+          "max_drawdown": [
+            0.032664743117986283
+          ],
+          "daily_trade_rate": [
+            1.2857142857142856
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      }
+    ],
+    "parameters": 23,
+    "training_loss": 0.6224135160446167,
+    "elapsed_seconds": 0.071341399976518,
+    "peak_cuda_bytes": 18472960
+  },
+  {
+    "id": "flow_k1_seed11",
+    "kind": "flow",
+    "cycles": 1,
+    "seed": 11,
+    "threshold": 0.0014,
+    "validation_score": -1000000.0,
+    "validation": {
+      "daily_sharpe": [
+        -9.299511202131848
+      ],
+      "annual_round_trips": [
+        625.7142944335938
+      ],
+      "annual_one_way_trades": [
+        1251.4285714285716
+      ],
+      "round_trips": [
+        12
+      ],
+      "net_return": [
+        -0.03931536449907558
+      ],
+      "max_drawdown": [
+        0.0520166282094956
+      ],
+      "daily_trade_rate": [
+        3.0
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    "threshold_trials": [
+      {
+        "score": -1000000.0,
+        "threshold": 0.0014,
+        "metrics": {
+          "daily_sharpe": [
+            -9.299511202131848
+          ],
+          "annual_round_trips": [
+            625.7142944335938
+          ],
+          "annual_one_way_trades": [
+            1251.4285714285716
+          ],
+          "round_trips": [
+            12
+          ],
+          "net_return": [
+            -0.03931536449907558
+          ],
+          "max_drawdown": [
+            0.0520166282094956
+          ],
+          "daily_trade_rate": [
+            3.0
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": -1000000.0,
+        "threshold": 0.0028,
+        "metrics": {
+          "daily_sharpe": [
+            -7.799572637865059
+          ],
+          "annual_round_trips": [
+            156.42857360839844
+          ],
+          "annual_one_way_trades": [
+            312.8571428571429
+          ],
+          "round_trips": [
+            3
+          ],
+          "net_return": [
+            -0.010986220583442119
+          ],
+          "max_drawdown": [
+            0.011718875546411378
+          ],
+          "daily_trade_rate": [
+            0.5714285714285714
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": -1000000.0,
+        "threshold": 0.0056,
+        "metrics": {
+          "daily_sharpe": [
+            0.0
+          ],
+          "annual_round_trips": [
+            0.0
+          ],
+          "annual_one_way_trades": [
+            0.0
+          ],
+          "round_trips": [
+            0
+          ],
+          "net_return": [
+            0.0
+          ],
+          "max_drawdown": [
+            0.0
+          ],
+          "daily_trade_rate": [
+            0.0
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      }
+    ],
+    "parameters": 8,
+    "training_loss": 0.6383855938911438,
+    "elapsed_seconds": 0.06545970001025125,
+    "peak_cuda_bytes": 18478080
+  },
+  {
+    "id": "flow_k1_seed29",
+    "kind": "flow",
+    "cycles": 1,
+    "seed": 29,
+    "threshold": 0.0014,
+    "validation_score": -1000000.0,
+    "validation": {
+      "daily_sharpe": [
+        -22.56447806242323
+      ],
+      "annual_round_trips": [
+        104.28571319580078
+      ],
+      "annual_one_way_trades": [
+        208.57142857142858
+      ],
+      "round_trips": [
+        2
+      ],
+      "net_return": [
+        -0.019434971223848407
+      ],
+      "max_drawdown": [
+        0.022518337145810863
+      ],
+      "daily_trade_rate": [
+        0.42857142857142855
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    "threshold_trials": [
+      {
+        "score": -1000000.0,
+        "threshold": 0.0014,
+        "metrics": {
+          "daily_sharpe": [
+            -22.56447806242323
+          ],
+          "annual_round_trips": [
+            104.28571319580078
+          ],
+          "annual_one_way_trades": [
+            208.57142857142858
+          ],
+          "round_trips": [
+            2
+          ],
+          "net_return": [
+            -0.019434971223848407
+          ],
+          "max_drawdown": [
+            0.022518337145810863
+          ],
+          "daily_trade_rate": [
+            0.42857142857142855
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": -1000000.0,
+        "threshold": 0.0028,
+        "metrics": {
+          "daily_sharpe": [
+            -4.734306213355464
+          ],
+          "annual_round_trips": [
+            208.57142639160156
+          ],
+          "annual_one_way_trades": [
+            417.14285714285717
+          ],
+          "round_trips": [
+            4
+          ],
+          "net_return": [
+            -0.0029034230280129414
+          ],
+          "max_drawdown": [
+            0.005220965462517491
+          ],
+          "daily_trade_rate": [
+            1.1428571428571428
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": -1000000.0,
+        "threshold": 0.0056,
+        "metrics": {
+          "daily_sharpe": [
+            0.0
+          ],
+          "annual_round_trips": [
+            0.0
+          ],
+          "annual_one_way_trades": [
+            0.0
+          ],
+          "round_trips": [
+            0
+          ],
+          "net_return": [
+            0.0
+          ],
+          "max_drawdown": [
+            0.0
+          ],
+          "daily_trade_rate": [
+            0.0
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      }
+    ],
+    "parameters": 8,
+    "training_loss": 0.6457583904266357,
+    "elapsed_seconds": 0.07124070002464578,
+    "peak_cuda_bytes": 18483200
+  },
+  {
+    "id": "flow_k1_seed47",
+    "kind": "flow",
+    "cycles": 1,
+    "seed": 47,
+    "threshold": 0.0014,
+    "validation_score": 5.538939535852678,
+    "validation": {
+      "daily_sharpe": [
+        5.544131261145724
+      ],
+      "annual_round_trips": [
+        521.4285888671875
+      ],
+      "annual_one_way_trades": [
+        1042.857142857143
+      ],
+      "round_trips": [
+        10
+      ],
+      "net_return": [
+        0.008877553199766242
+      ],
+      "max_drawdown": [
+        0.01038345058609158
+      ],
+      "daily_trade_rate": [
+        2.714285714285714
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    "threshold_trials": [
+      {
+        "score": 5.538939535852678,
+        "threshold": 0.0014,
+        "metrics": {
+          "daily_sharpe": [
+            5.544131261145724
+          ],
+          "annual_round_trips": [
+            521.4285888671875
+          ],
+          "annual_one_way_trades": [
+            1042.857142857143
+          ],
+          "round_trips": [
+            10
+          ],
+          "net_return": [
+            0.008877553199766242
+          ],
+          "max_drawdown": [
+            0.01038345058609158
+          ],
+          "daily_trade_rate": [
+            2.714285714285714
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": -1000000.0,
+        "threshold": 0.0028,
+        "metrics": {
+          "daily_sharpe": [
+            -7.199009357483985
+          ],
+          "annual_round_trips": [
+            208.57142639160156
+          ],
+          "annual_one_way_trades": [
+            417.14285714285717
+          ],
+          "round_trips": [
+            4
+          ],
+          "net_return": [
+            -0.005615556956671042
+          ],
+          "max_drawdown": [
+            0.007074024961540304
+          ],
+          "daily_trade_rate": [
+            1.1428571428571428
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": -1000000.0,
+        "threshold": 0.0056,
+        "metrics": {
+          "daily_sharpe": [
+            0.0
+          ],
+          "annual_round_trips": [
+            0.0
+          ],
+          "annual_one_way_trades": [
+            0.0
+          ],
+          "round_trips": [
+            0
+          ],
+          "net_return": [
+            0.0
+          ],
+          "max_drawdown": [
+            0.0
+          ],
+          "daily_trade_rate": [
+            0.0
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      }
+    ],
+    "parameters": 8,
+    "training_loss": 0.6703582406044006,
+    "elapsed_seconds": 0.07022510000388138,
+    "peak_cuda_bytes": 18488320
+  },
+  {
+    "id": "mixed_k1_seed11",
+    "kind": "mixed",
+    "cycles": 1,
+    "seed": 11,
+    "threshold": 0.0014,
+    "validation_score": 12.97381171137505,
+    "validation": {
+      "daily_sharpe": [
+        12.980452915852341
+      ],
+      "annual_round_trips": [
+        521.4285888671875
+      ],
+      "annual_one_way_trades": [
+        1042.857142857143
+      ],
+      "round_trips": [
+        10
+      ],
+      "net_return": [
+        0.03899991606679909
+      ],
+      "max_drawdown": [
+        0.013282408954582103
+      ],
+      "daily_trade_rate": [
+        2.4285714285714284
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    "threshold_trials": [
+      {
+        "score": 12.97381171137505,
+        "threshold": 0.0014,
+        "metrics": {
+          "daily_sharpe": [
+            12.980452915852341
+          ],
+          "annual_round_trips": [
+            521.4285888671875
+          ],
+          "annual_one_way_trades": [
+            1042.857142857143
+          ],
+          "round_trips": [
+            10
+          ],
+          "net_return": [
+            0.03899991606679909
+          ],
+          "max_drawdown": [
+            0.013282408954582103
+          ],
+          "daily_trade_rate": [
+            2.4285714285714284
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 10.18092499268425,
+        "threshold": 0.0028,
+        "metrics": {
+          "daily_sharpe": [
+            10.187077936725704
+          ],
+          "annual_round_trips": [
+            573.5714111328125
+          ],
+          "annual_one_way_trades": [
+            1147.142857142857
+          ],
+          "round_trips": [
+            11
+          ],
+          "net_return": [
+            0.031708046114160116
+          ],
+          "max_drawdown": [
+            0.012305888082907446
+          ],
+          "daily_trade_rate": [
+            2.714285714285714
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 9.66854159322963,
+        "threshold": 0.0056,
+        "metrics": {
+          "daily_sharpe": [
+            9.6714087690468
+          ],
+          "annual_round_trips": [
+            208.57142639160156
+          ],
+          "annual_one_way_trades": [
+            417.14285714285717
+          ],
+          "round_trips": [
+            4
+          ],
+          "net_return": [
+            0.025148755672036893
+          ],
+          "max_drawdown": [
+            0.005734351634336554
+          ],
+          "daily_trade_rate": [
+            0.7142857142857142
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      }
+    ],
+    "parameters": 30,
+    "training_loss": 0.6030405163764954,
+    "elapsed_seconds": 0.06288860001950525,
+    "peak_cuda_bytes": 18502656
+  },
+  {
+    "id": "mixed_k1_seed29",
+    "kind": "mixed",
+    "cycles": 1,
+    "seed": 29,
+    "threshold": 0.0056,
+    "validation_score": 5.262437905473219,
+    "validation": {
+      "daily_sharpe": [
+        5.262970791674537
+      ],
+      "annual_round_trips": [
+        104.28571319580078
+      ],
+      "annual_one_way_trades": [
+        208.57142857142858
+      ],
+      "round_trips": [
+        2
+      ],
+      "net_return": [
+        0.003107324585041038
+      ],
+      "max_drawdown": [
+        0.001065772402635612
+      ],
+      "daily_trade_rate": [
+        0.5714285714285714
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    "threshold_trials": [
+      {
+        "score": 2.5138284361970973,
+        "threshold": 0.0014,
+        "metrics": {
+          "daily_sharpe": [
+            2.5207132740189713
+          ],
+          "annual_round_trips": [
+            625.7142944335938
+          ],
+          "annual_one_way_trades": [
+            1251.4285714285716
+          ],
+          "round_trips": [
+            12
+          ],
+          "net_return": [
+            0.0054693151115348115
+          ],
+          "max_drawdown": [
+            0.013769675643748425
+          ],
+          "daily_trade_rate": [
+            3.142857142857143
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 3.8932240537659886,
+        "threshold": 0.0028,
+        "metrics": {
+          "daily_sharpe": [
+            3.896928690589056
+          ],
+          "annual_round_trips": [
+            521.4285888671875
+          ],
+          "annual_one_way_trades": [
+            1042.857142857143
+          ],
+          "round_trips": [
+            10
+          ],
+          "net_return": [
+            0.006873097093172298
+          ],
+          "max_drawdown": [
+            0.007409273646135195
+          ],
+          "daily_trade_rate": [
+            2.714285714285714
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 5.262437905473219,
+        "threshold": 0.0056,
+        "metrics": {
+          "daily_sharpe": [
+            5.262970791674537
+          ],
+          "annual_round_trips": [
+            104.28571319580078
+          ],
+          "annual_one_way_trades": [
+            208.57142857142858
+          ],
+          "round_trips": [
+            2
+          ],
+          "net_return": [
+            0.003107324585041038
+          ],
+          "max_drawdown": [
+            0.001065772402635612
+          ],
+          "daily_trade_rate": [
+            0.5714285714285714
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      }
+    ],
+    "parameters": 30,
+    "training_loss": 0.5971434712409973,
+    "elapsed_seconds": 0.0751563000085298,
+    "peak_cuda_bytes": 18507776
+  },
+  {
+    "id": "mixed_k1_seed47",
+    "kind": "mixed",
+    "cycles": 1,
+    "seed": 47,
+    "threshold": 0.0014,
+    "validation_score": -1000000.0,
+    "validation": {
+      "daily_sharpe": [
+        -8.941959057790763
+      ],
+      "annual_round_trips": [
+        521.4285888671875
+      ],
+      "annual_one_way_trades": [
+        1042.857142857143
+      ],
+      "round_trips": [
+        10
+      ],
+      "net_return": [
+        -0.036861396623658726
+      ],
+      "max_drawdown": [
+        0.04917521256863011
+      ],
+      "daily_trade_rate": [
+        2.4285714285714284
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    "threshold_trials": [
+      {
+        "score": -1000000.0,
+        "threshold": 0.0014,
+        "metrics": {
+          "daily_sharpe": [
+            -8.941959057790763
+          ],
+          "annual_round_trips": [
+            521.4285888671875
+          ],
+          "annual_one_way_trades": [
+            1042.857142857143
+          ],
+          "round_trips": [
+            10
+          ],
+          "net_return": [
+            -0.036861396623658726
+          ],
+          "max_drawdown": [
+            0.04917521256863011
+          ],
+          "daily_trade_rate": [
+            2.4285714285714284
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": -1000000.0,
+        "threshold": 0.0028,
+        "metrics": {
+          "daily_sharpe": [
+            -8.91653371820217
+          ],
+          "annual_round_trips": [
+            573.5714111328125
+          ],
+          "annual_one_way_trades": [
+            1147.142857142857
+          ],
+          "round_trips": [
+            11
+          ],
+          "net_return": [
+            -0.03434971093697514
+          ],
+          "max_drawdown": [
+            0.04518810998142497
+          ],
+          "daily_trade_rate": [
+            2.714285714285714
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": -1000000.0,
+        "threshold": 0.0056,
+        "metrics": {
+          "daily_sharpe": [
+            -7.173648132252589
+          ],
+          "annual_round_trips": [
+            260.71429443359375
+          ],
+          "annual_one_way_trades": [
+            521.4285714285714
+          ],
+          "round_trips": [
+            5
+          ],
+          "net_return": [
+            -0.02408847032457828
+          ],
+          "max_drawdown": [
+            0.03258664383354215
+          ],
+          "daily_trade_rate": [
+            1.0
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      }
+    ],
+    "parameters": 30,
+    "training_loss": 0.6035442352294922,
+    "elapsed_seconds": 0.06947509999736212,
+    "peak_cuda_bytes": 18512896
+  },
+  {
+    "id": "gru_k1_seed11",
+    "kind": "gru",
+    "cycles": 1,
+    "seed": 11,
+    "threshold": 0.0014,
+    "validation_score": 30.780496146304007,
+    "validation": {
+      "daily_sharpe": [
+        30.784913518912184
+      ],
+      "annual_round_trips": [
+        625.7142944335938
+      ],
+      "annual_one_way_trades": [
+        1251.4285714285716
+      ],
+      "round_trips": [
+        12
+      ],
+      "net_return": [
+        0.0436270949414741
+      ],
+      "max_drawdown": [
+        0.008834745216355966
+      ],
+      "daily_trade_rate": [
+        3.0
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    "threshold_trials": [
+      {
+        "score": 30.780496146304007,
+        "threshold": 0.0014,
+        "metrics": {
+          "daily_sharpe": [
+            30.784913518912184
+          ],
+          "annual_round_trips": [
+            625.7142944335938
+          ],
+          "annual_one_way_trades": [
+            1251.4285714285716
+          ],
+          "round_trips": [
+            12
+          ],
+          "net_return": [
+            0.0436270949414741
+          ],
+          "max_drawdown": [
+            0.008834745216355966
+          ],
+          "daily_trade_rate": [
+            3.0
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 20.870870065007463,
+        "threshold": 0.0028,
+        "metrics": {
+          "daily_sharpe": [
+            20.873602142631604
+          ],
+          "annual_round_trips": [
+            730.0
+          ],
+          "annual_one_way_trades": [
+            1460.0
+          ],
+          "round_trips": [
+            14
+          ],
+          "net_return": [
+            0.03518029176788762
+          ],
+          "max_drawdown": [
+            0.005464155248281588
+          ],
+          "daily_trade_rate": [
+            3.714285714285714
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 16.072092311546875,
+        "threshold": 0.0056,
+        "metrics": {
+          "daily_sharpe": [
+            16.07484619325258
+          ],
+          "annual_round_trips": [
+            521.4285888671875
+          ],
+          "annual_one_way_trades": [
+            1042.857142857143
+          ],
+          "round_trips": [
+            10
+          ],
+          "net_return": [
+            0.026939136973337607
+          ],
+          "max_drawdown": [
+            0.005507763411410238
+          ],
+          "daily_trade_rate": [
+            2.571428571428571
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      }
+    ],
+    "parameters": 1841,
+    "training_loss": 0.48017966747283936,
+    "elapsed_seconds": 0.21069889998761937,
+    "peak_cuda_bytes": 54924288
+  },
+  {
+    "id": "gru_k1_seed29",
+    "kind": "gru",
+    "cycles": 1,
+    "seed": 29,
+    "threshold": 0.0014,
+    "validation_score": 33.191433442131654,
+    "validation": {
+      "daily_sharpe": [
+        33.19582936810578
+      ],
+      "annual_round_trips": [
+        677.8571166992188
+      ],
+      "annual_one_way_trades": [
+        1355.7142857142858
+      ],
+      "round_trips": [
+        13
+      ],
+      "net_return": [
+        0.048764076981823834
+      ],
+      "max_drawdown": [
+        0.008791851948248053
+      ],
+      "daily_trade_rate": [
+        3.2857142857142856
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    "threshold_trials": [
+      {
+        "score": 33.191433442131654,
+        "threshold": 0.0014,
+        "metrics": {
+          "daily_sharpe": [
+            33.19582936810578
+          ],
+          "annual_round_trips": [
+            677.8571166992188
+          ],
+          "annual_one_way_trades": [
+            1355.7142857142858
+          ],
+          "round_trips": [
+            13
+          ],
+          "net_return": [
+            0.048764076981823834
+          ],
+          "max_drawdown": [
+            0.008791851948248053
+          ],
+          "daily_trade_rate": [
+            3.2857142857142856
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 30.980057971528332,
+        "threshold": 0.0028,
+        "metrics": {
+          "daily_sharpe": [
+            30.982755222358648
+          ],
+          "annual_round_trips": [
+            573.5714111328125
+          ],
+          "annual_one_way_trades": [
+            1147.142857142857
+          ],
+          "round_trips": [
+            11
+          ],
+          "net_return": [
+            0.04962998191224299
+          ],
+          "max_drawdown": [
+            0.005394501660629603
+          ],
+          "daily_trade_rate": [
+            2.8571428571428568
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 18.724027177809873,
+        "threshold": 0.0056,
+        "metrics": {
+          "daily_sharpe": [
+            18.726113269575134
+          ],
+          "annual_round_trips": [
+            417.1428527832031
+          ],
+          "annual_one_way_trades": [
+            834.2857142857143
+          ],
+          "round_trips": [
+            8
+          ],
+          "net_return": [
+            0.03312787890798763
+          ],
+          "max_drawdown": [
+            0.004172183530523621
+          ],
+          "daily_trade_rate": [
+            2.142857142857143
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      }
+    ],
+    "parameters": 1841,
+    "training_loss": 0.4691999554634094,
+    "elapsed_seconds": 0.1478120999818202,
+    "peak_cuda_bytes": 54937600
+  },
+  {
+    "id": "gru_k1_seed47",
+    "kind": "gru",
+    "cycles": 1,
+    "seed": 47,
+    "threshold": 0.0028,
+    "validation_score": 9.865323114618944,
+    "validation": {
+      "daily_sharpe": [
+        9.869722907135245
+      ],
+      "annual_round_trips": [
+        625.7142944335938
+      ],
+      "annual_one_way_trades": [
+        1251.4285714285716
+      ],
+      "round_trips": [
+        12
+      ],
+      "net_return": [
+        0.019469123975136338
+      ],
+      "max_drawdown": [
+        0.00879958503260303
+      ],
+      "daily_trade_rate": [
+        3.0
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    "threshold_trials": [
+      {
+        "score": 2.121368263780922,
+        "threshold": 0.0014,
+        "metrics": {
+          "daily_sharpe": [
+            2.131008429961192
+          ],
+          "annual_round_trips": [
+            573.5714111328125
+          ],
+          "annual_one_way_trades": [
+            1147.142857142857
+          ],
+          "round_trips": [
+            11
+          ],
+          "net_return": [
+            0.006391372709848353
+          ],
+          "max_drawdown": [
+            0.019280332360540386
+          ],
+          "daily_trade_rate": [
+            2.714285714285714
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 9.865323114618944,
+        "threshold": 0.0028,
+        "metrics": {
+          "daily_sharpe": [
+            9.869722907135245
+          ],
+          "annual_round_trips": [
+            625.7142944335938
+          ],
+          "annual_one_way_trades": [
+            1251.4285714285716
+          ],
+          "round_trips": [
+            12
+          ],
+          "net_return": [
+            0.019469123975136338
+          ],
+          "max_drawdown": [
+            0.00879958503260303
+          ],
+          "daily_trade_rate": [
+            3.0
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 0.410310077205691,
+        "threshold": 0.0056,
+        "metrics": {
+          "daily_sharpe": [
+            0.41508358933849426
+          ],
+          "annual_round_trips": [
+            521.4285888671875
+          ],
+          "annual_one_way_trades": [
+            1042.857142857143
+          ],
+          "round_trips": [
+            10
+          ],
+          "net_return": [
+            0.0006011233784846137
+          ],
+          "max_drawdown": [
+            0.009547024265606496
+          ],
+          "daily_trade_rate": [
+            2.4285714285714284
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      }
+    ],
+    "parameters": 1841,
+    "training_loss": 0.48204460740089417,
+    "elapsed_seconds": 0.1352333999820985,
+    "peak_cuda_bytes": 54950912
+  },
+  {
+    "id": "recursive_k1_seed11",
+    "kind": "recursive",
+    "cycles": 1,
+    "seed": 11,
+    "threshold": 0.0014,
+    "validation_score": 34.168553883926315,
+    "validation": {
+      "daily_sharpe": [
+        34.172944361690625
+      ],
+      "annual_round_trips": [
+        677.8571166992188
+      ],
+      "annual_one_way_trades": [
+        1355.7142857142858
+      ],
+      "round_trips": [
+        13
+      ],
+      "net_return": [
+        0.050077047522716356
+      ],
+      "max_drawdown": [
+        0.008780955528620016
+      ],
+      "daily_trade_rate": [
+        3.2857142857142856
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    "threshold_trials": [
+      {
+        "score": 34.168553883926315,
+        "threshold": 0.0014,
+        "metrics": {
+          "daily_sharpe": [
+            34.172944361690625
+          ],
+          "annual_round_trips": [
+            677.8571166992188
+          ],
+          "annual_one_way_trades": [
+            1355.7142857142858
+          ],
+          "round_trips": [
+            13
+          ],
+          "net_return": [
+            0.050077047522716356
+          ],
+          "max_drawdown": [
+            0.008780955528620016
+          ],
+          "daily_trade_rate": [
+            3.2857142857142856
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 34.1208395517878,
+        "threshold": 0.0028,
+        "metrics": {
+          "daily_sharpe": [
+            34.125274430703456
+          ],
+          "annual_round_trips": [
+            677.8571166992188
+          ],
+          "annual_one_way_trades": [
+            1355.7142857142858
+          ],
+          "round_trips": [
+            13
+          ],
+          "net_return": [
+            0.03947074542301965
+          ],
+          "max_drawdown": [
+            0.008869757831299507
+          ],
+          "daily_trade_rate": [
+            3.2857142857142856
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 21.536159548563838,
+        "threshold": 0.0056,
+        "metrics": {
+          "daily_sharpe": [
+            21.54064856330518
+          ],
+          "annual_round_trips": [
+            677.8571166992188
+          ],
+          "annual_one_way_trades": [
+            1355.7142857142858
+          ],
+          "round_trips": [
+            13
+          ],
+          "net_return": [
+            0.026218230574265977
+          ],
+          "max_drawdown": [
+            0.00897802948268267
+          ],
+          "daily_trade_rate": [
+            3.2857142857142856
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      }
+    ],
+    "parameters": 2369,
+    "training_loss": 0.4422520101070404,
+    "elapsed_seconds": 0.16843349998816848,
+    "peak_cuda_bytes": 54974464
+  },
+  {
+    "id": "recursive_k1_seed29",
+    "kind": "recursive",
+    "cycles": 1,
+    "seed": 29,
+    "threshold": 0.0028,
+    "validation_score": 38.63993439449457,
+    "validation": {
+      "daily_sharpe": [
+        38.64263321731058
+      ],
+      "annual_round_trips": [
+        521.4285888671875
+      ],
+      "annual_one_way_trades": [
+        1042.857142857143
+      ],
+      "round_trips": [
+        10
+      ],
+      "net_return": [
+        0.0490152870414613
+      ],
+      "max_drawdown": [
+        0.005397645632025716
+      ],
+      "daily_trade_rate": [
+        2.571428571428571
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    "threshold_trials": [
+      {
+        "score": 38.425341053290175,
+        "threshold": 0.0014,
+        "metrics": {
+          "daily_sharpe": [
+            38.429247564667406
+          ],
+          "annual_round_trips": [
+            469.28570556640625
+          ],
+          "annual_one_way_trades": [
+            938.5714285714287
+          ],
+          "round_trips": [
+            9
+          ],
+          "net_return": [
+            0.048378295200659505
+          ],
+          "max_drawdown": [
+            0.007813022754464938
+          ],
+          "daily_trade_rate": [
+            2.2857142857142856
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 38.63993439449457,
+        "threshold": 0.0028,
+        "metrics": {
+          "daily_sharpe": [
+            38.64263321731058
+          ],
+          "annual_round_trips": [
+            521.4285888671875
+          ],
+          "annual_one_way_trades": [
+            1042.857142857143
+          ],
+          "round_trips": [
+            10
+          ],
+          "net_return": [
+            0.0490152870414613
+          ],
+          "max_drawdown": [
+            0.005397645632025716
+          ],
+          "daily_trade_rate": [
+            2.571428571428571
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 19.625502827768692,
+        "threshold": 0.0056,
+        "metrics": {
+          "daily_sharpe": [
+            19.628023681692024
+          ],
+          "annual_round_trips": [
+            312.8571472167969
+          ],
+          "annual_one_way_trades": [
+            625.7142857142858
+          ],
+          "round_trips": [
+            6
+          ],
+          "net_return": [
+            0.049165444569480465
+          ],
+          "max_drawdown": [
+            0.005041707846667909
+          ],
+          "daily_trade_rate": [
+            1.5714285714285714
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      }
+    ],
+    "parameters": 2369,
+    "training_loss": 0.4393251836299896,
+    "elapsed_seconds": 0.16434230000595562,
+    "peak_cuda_bytes": 54990336
+  },
+  {
+    "id": "recursive_k1_seed47",
+    "kind": "recursive",
+    "cycles": 1,
+    "seed": 47,
+    "threshold": 0.0014,
+    "validation_score": 39.96095311428345,
+    "validation": {
+      "daily_sharpe": [
+        39.965320019614175
+      ],
+      "annual_round_trips": [
+        730.0
+      ],
+      "annual_one_way_trades": [
+        1460.0
+      ],
+      "round_trips": [
+        14
+      ],
+      "net_return": [
+        0.055795548133788175
+      ],
+      "max_drawdown": [
+        0.008733810661459729
+      ],
+      "daily_trade_rate": [
+        3.571428571428571
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    "threshold_trials": [
+      {
+        "score": 39.96095311428345,
+        "threshold": 0.0014,
+        "metrics": {
+          "daily_sharpe": [
+            39.965320019614175
+          ],
+          "annual_round_trips": [
+            730.0
+          ],
+          "annual_one_way_trades": [
+            1460.0
+          ],
+          "round_trips": [
+            14
+          ],
+          "net_return": [
+            0.055795548133788175
+          ],
+          "max_drawdown": [
+            0.008733810661459729
+          ],
+          "daily_trade_rate": [
+            3.571428571428571
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 36.20044525080761,
+        "threshold": 0.0028,
+        "metrics": {
+          "daily_sharpe": [
+            36.20483208286996
+          ],
+          "annual_round_trips": [
+            730.0
+          ],
+          "annual_one_way_trades": [
+            1460.0
+          ],
+          "round_trips": [
+            14
+          ],
+          "net_return": [
+            0.050957450860788844
+          ],
+          "max_drawdown": [
+            0.008773664124707148
+          ],
+          "daily_trade_rate": [
+            3.571428571428571
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 20.39298514581304,
+        "threshold": 0.0056,
+        "metrics": {
+          "daily_sharpe": [
+            20.397480654244905
+          ],
+          "annual_round_trips": [
+            573.5714111328125
+          ],
+          "annual_one_way_trades": [
+            1147.142857142857
+          ],
+          "round_trips": [
+            11
+          ],
+          "net_return": [
+            0.011425173319119963
+          ],
+          "max_drawdown": [
+            0.00899101686372894
+          ],
+          "daily_trade_rate": [
+            2.714285714285714
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      }
+    ],
+    "parameters": 2369,
+    "training_loss": 0.42939794063568115,
+    "elapsed_seconds": 0.159159799979534,
+    "peak_cuda_bytes": 55006208
+  },
+  {
+    "id": "recursive_k2_seed11",
+    "kind": "recursive",
+    "cycles": 2,
+    "seed": 11,
+    "threshold": 0.0028,
+    "validation_score": 33.484669797123054,
+    "validation": {
+      "daily_sharpe": [
+        33.489097836349856
+      ],
+      "annual_round_trips": [
+        677.8571166992188
+      ],
+      "annual_one_way_trades": [
+        1355.7142857142858
+      ],
+      "round_trips": [
+        13
+      ],
+      "net_return": [
+        0.04109071339766146
+      ],
+      "max_drawdown": [
+        0.008856078453602367
+      ],
+      "daily_trade_rate": [
+        3.2857142857142856
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    "threshold_trials": [
+      {
+        "score": 31.992775619495742,
+        "threshold": 0.0014,
+        "metrics": {
+          "daily_sharpe": [
+            31.997185282473055
+          ],
+          "annual_round_trips": [
+            730.0
+          ],
+          "annual_one_way_trades": [
+            1460.0
+          ],
+          "round_trips": [
+            14
+          ],
+          "net_return": [
+            0.04546798334832158
+          ],
+          "max_drawdown": [
+            0.00881932595462298
+          ],
+          "daily_trade_rate": [
+            3.571428571428571
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 33.484669797123054,
+        "threshold": 0.0028,
+        "metrics": {
+          "daily_sharpe": [
+            33.489097836349856
+          ],
+          "annual_round_trips": [
+            677.8571166992188
+          ],
+          "annual_one_way_trades": [
+            1355.7142857142858
+          ],
+          "round_trips": [
+            13
+          ],
+          "net_return": [
+            0.04109071339766146
+          ],
+          "max_drawdown": [
+            0.008856078453602367
+          ],
+          "daily_trade_rate": [
+            3.2857142857142856
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 25.31171941479107,
+        "threshold": 0.0056,
+        "metrics": {
+          "daily_sharpe": [
+            25.31621023669944
+          ],
+          "annual_round_trips": [
+            677.8571166992188
+          ],
+          "annual_one_way_trades": [
+            1355.7142857142858
+          ],
+          "round_trips": [
+            13
+          ],
+          "net_return": [
+            0.02640598632235447
+          ],
+          "max_drawdown": [
+            0.008981643816739271
+          ],
+          "daily_trade_rate": [
+            3.2857142857142856
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      }
+    ],
+    "parameters": 2369,
+    "training_loss": 0.42477908730506897,
+    "elapsed_seconds": 0.2374423999863211,
+    "peak_cuda_bytes": 55022080
+  },
+  {
+    "id": "recursive_k2_seed29",
+    "kind": "recursive",
+    "cycles": 2,
+    "seed": 29,
+    "threshold": 0.0028,
+    "validation_score": 28.473066177129933,
+    "validation": {
+      "daily_sharpe": [
+        28.475778285326275
+      ],
+      "annual_round_trips": [
+        521.4285888671875
+      ],
+      "annual_one_way_trades": [
+        1042.857142857143
+      ],
+      "round_trips": [
+        10
+      ],
+      "net_return": [
+        0.043848752768751886
+      ],
+      "max_drawdown": [
+        0.0054242163926809805
+      ],
+      "daily_trade_rate": [
+        2.571428571428571
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    "threshold_trials": [
+      {
+        "score": 26.768231827127533,
+        "threshold": 0.0014,
+        "metrics": {
+          "daily_sharpe": [
+            26.77341558861883
+          ],
+          "annual_round_trips": [
+            677.8571166992188
+          ],
+          "annual_one_way_trades": [
+            1355.7142857142858
+          ],
+          "round_trips": [
+            13
+          ],
+          "net_return": [
+            0.0458726434223804
+          ],
+          "max_drawdown": [
+            0.01036752298259247
+          ],
+          "daily_trade_rate": [
+            3.2857142857142856
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 28.473066177129933,
+        "threshold": 0.0028,
+        "metrics": {
+          "daily_sharpe": [
+            28.475778285326275
+          ],
+          "annual_round_trips": [
+            521.4285888671875
+          ],
+          "annual_one_way_trades": [
+            1042.857142857143
+          ],
+          "round_trips": [
+            10
+          ],
+          "net_return": [
+            0.043848752768751886
+          ],
+          "max_drawdown": [
+            0.0054242163926809805
+          ],
+          "daily_trade_rate": [
+            2.571428571428571
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 25.014329952416187,
+        "threshold": 0.0056,
+        "metrics": {
+          "daily_sharpe": [
+            25.016628737950427
+          ],
+          "annual_round_trips": [
+            417.1428527832031
+          ],
+          "annual_one_way_trades": [
+            834.2857142857143
+          ],
+          "round_trips": [
+            8
+          ],
+          "net_return": [
+            0.04438607739730793
+          ],
+          "max_drawdown": [
+            0.00459757106848202
+          ],
+          "daily_trade_rate": [
+            2.142857142857143
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      }
+    ],
+    "parameters": 2369,
+    "training_loss": 0.41916581988334656,
+    "elapsed_seconds": 0.23741850000806153,
+    "peak_cuda_bytes": 55037952
+  },
+  {
+    "id": "recursive_k2_seed47",
+    "kind": "recursive",
+    "cycles": 2,
+    "seed": 47,
+    "threshold": 0.0028,
+    "validation_score": 39.528916246248215,
+    "validation": {
+      "daily_sharpe": [
+        39.53335546172703
+      ],
+      "annual_round_trips": [
+        782.142822265625
+      ],
+      "annual_one_way_trades": [
+        1564.2857142857144
+      ],
+      "round_trips": [
+        15
+      ],
+      "net_return": [
+        0.038103619450717385
+      ],
+      "max_drawdown": [
+        0.008878430957622196
+      ],
+      "daily_trade_rate": [
+        3.8571428571428568
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    "threshold_trials": [
+      {
+        "score": 37.02682652745343,
+        "threshold": 0.0014,
+        "metrics": {
+          "daily_sharpe": [
+            37.031222482806015
+          ],
+          "annual_round_trips": [
+            730.0
+          ],
+          "annual_one_way_trades": [
+            1460.0
+          ],
+          "round_trips": [
+            14
+          ],
+          "net_return": [
+            0.04875700585342546
+          ],
+          "max_drawdown": [
+            0.008791910705172046
+          ],
+          "daily_trade_rate": [
+            3.571428571428571
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 39.528916246248215,
+        "threshold": 0.0028,
+        "metrics": {
+          "daily_sharpe": [
+            39.53335546172703
+          ],
+          "annual_round_trips": [
+            782.142822265625
+          ],
+          "annual_one_way_trades": [
+            1564.2857142857144
+          ],
+          "round_trips": [
+            15
+          ],
+          "net_return": [
+            0.038103619450717385
+          ],
+          "max_drawdown": [
+            0.008878430957622196
+          ],
+          "daily_trade_rate": [
+            3.8571428571428568
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 12.02246763307054,
+        "threshold": 0.0056,
+        "metrics": {
+          "daily_sharpe": [
+            12.026886619669312
+          ],
+          "annual_round_trips": [
+            677.8571166992188
+          ],
+          "annual_one_way_trades": [
+            1355.7142857142858
+          ],
+          "round_trips": [
+            13
+          ],
+          "net_return": [
+            0.014830996363704774
+          ],
+          "max_drawdown": [
+            0.00883797319754187
+          ],
+          "daily_trade_rate": [
+            3.2857142857142856
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      }
+    ],
+    "parameters": 2369,
+    "training_loss": 0.411100834608078,
+    "elapsed_seconds": 0.3260454999981448,
+    "peak_cuda_bytes": 55053824
+  },
+  {
+    "id": "recursive_k4_seed11",
+    "kind": "recursive",
+    "cycles": 4,
+    "seed": 11,
+    "threshold": 0.0014,
+    "validation_score": 31.992775619495742,
+    "validation": {
+      "daily_sharpe": [
+        31.997185282473055
+      ],
+      "annual_round_trips": [
+        730.0
+      ],
+      "annual_one_way_trades": [
+        1460.0
+      ],
+      "round_trips": [
+        14
+      ],
+      "net_return": [
+        0.04546798334832158
+      ],
+      "max_drawdown": [
+        0.00881932595462298
+      ],
+      "daily_trade_rate": [
+        3.571428571428571
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    "threshold_trials": [
+      {
+        "score": 31.992775619495742,
+        "threshold": 0.0014,
+        "metrics": {
+          "daily_sharpe": [
+            31.997185282473055
+          ],
+          "annual_round_trips": [
+            730.0
+          ],
+          "annual_one_way_trades": [
+            1460.0
+          ],
+          "round_trips": [
+            14
+          ],
+          "net_return": [
+            0.04546798334832158
+          ],
+          "max_drawdown": [
+            0.00881932595462298
+          ],
+          "daily_trade_rate": [
+            3.571428571428571
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 31.992775619495742,
+        "threshold": 0.0028,
+        "metrics": {
+          "daily_sharpe": [
+            31.997185282473055
+          ],
+          "annual_round_trips": [
+            730.0
+          ],
+          "annual_one_way_trades": [
+            1460.0
+          ],
+          "round_trips": [
+            14
+          ],
+          "net_return": [
+            0.04546798334832158
+          ],
+          "max_drawdown": [
+            0.00881932595462298
+          ],
+          "daily_trade_rate": [
+            3.571428571428571
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 28.084154183096757,
+        "threshold": 0.0056,
+        "metrics": {
+          "daily_sharpe": [
+            28.08861549961128
+          ],
+          "annual_round_trips": [
+            677.8571166992188
+          ],
+          "annual_one_way_trades": [
+            1355.7142857142858
+          ],
+          "round_trips": [
+            13
+          ],
+          "net_return": [
+            0.03325575424920846
+          ],
+          "max_drawdown": [
+            0.008922633029043836
+          ],
+          "daily_trade_rate": [
+            3.2857142857142856
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      }
+    ],
+    "parameters": 2369,
+    "training_loss": 0.41768741607666016,
+    "elapsed_seconds": 0.2883641999796964,
+    "peak_cuda_bytes": 55069696
+  },
+  {
+    "id": "recursive_k4_seed29",
+    "kind": "recursive",
+    "cycles": 4,
+    "seed": 29,
+    "threshold": 0.0028,
+    "validation_score": 24.171801992334892,
+    "validation": {
+      "daily_sharpe": [
+        24.17694991910258
+      ],
+      "annual_round_trips": [
+        625.7142944335938
+      ],
+      "annual_one_way_trades": [
+        1251.4285714285716
+      ],
+      "round_trips": [
+        12
+      ],
+      "net_return": [
+        0.03825012186716159
+      ],
+      "max_drawdown": [
+        0.010295853535375654
+      ],
+      "daily_trade_rate": [
+        3.142857142857143
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    "threshold_trials": [
+      {
+        "score": 21.29684021875118,
+        "threshold": 0.0014,
+        "metrics": {
+          "daily_sharpe": [
+            21.302050108730104
+          ],
+          "annual_round_trips": [
+            677.8571166992188
+          ],
+          "annual_one_way_trades": [
+            1355.7142857142858
+          ],
+          "round_trips": [
+            13
+          ],
+          "net_return": [
+            0.040706109149670766
+          ],
+          "max_drawdown": [
+            0.010419779957853259
+          ],
+          "daily_trade_rate": [
+            3.2857142857142856
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 24.171801992334892,
+        "threshold": 0.0028,
+        "metrics": {
+          "daily_sharpe": [
+            24.17694991910258
+          ],
+          "annual_round_trips": [
+            625.7142944335938
+          ],
+          "annual_one_way_trades": [
+            1251.4285714285716
+          ],
+          "round_trips": [
+            12
+          ],
+          "net_return": [
+            0.03825012186716159
+          ],
+          "max_drawdown": [
+            0.010295853535375654
+          ],
+          "daily_trade_rate": [
+            3.142857142857143
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 23.71642495833775,
+        "threshold": 0.0056,
+        "metrics": {
+          "daily_sharpe": [
+            23.718727665836806
+          ],
+          "annual_round_trips": [
+            417.1428527832031
+          ],
+          "annual_one_way_trades": [
+            834.2857142857143
+          ],
+          "round_trips": [
+            8
+          ],
+          "net_return": [
+            0.04264088755306972
+          ],
+          "max_drawdown": [
+            0.0046054149981128445
+          ],
+          "daily_trade_rate": [
+            2.142857142857143
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      }
+    ],
+    "parameters": 2369,
+    "training_loss": 0.4091589152812958,
+    "elapsed_seconds": 0.29083189999801107,
+    "peak_cuda_bytes": 55085568
+  },
+  {
+    "id": "recursive_k4_seed47",
+    "kind": "recursive",
+    "cycles": 4,
+    "seed": 47,
+    "threshold": 0.0014,
+    "validation_score": 48.053175252774146,
+    "validation": {
+      "daily_sharpe": [
+        48.057599037304406
+      ],
+      "annual_round_trips": [
+        730.0
+      ],
+      "annual_one_way_trades": [
+        1460.0
+      ],
+      "round_trips": [
+        14
+      ],
+      "net_return": [
+        0.04175714741291747
+      ],
+      "max_drawdown": [
+        0.00884756906051376
+      ],
+      "daily_trade_rate": [
+        3.571428571428571
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    "threshold_trials": [
+      {
+        "score": 48.053175252774146,
+        "threshold": 0.0014,
+        "metrics": {
+          "daily_sharpe": [
+            48.057599037304406
+          ],
+          "annual_round_trips": [
+            730.0
+          ],
+          "annual_one_way_trades": [
+            1460.0
+          ],
+          "round_trips": [
+            14
+          ],
+          "net_return": [
+            0.04175714741291747
+          ],
+          "max_drawdown": [
+            0.00884756906051376
+          ],
+          "daily_trade_rate": [
+            3.571428571428571
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 39.528916246248215,
+        "threshold": 0.0028,
+        "metrics": {
+          "daily_sharpe": [
+            39.53335546172703
+          ],
+          "annual_round_trips": [
+            782.142822265625
+          ],
+          "annual_one_way_trades": [
+            1564.2857142857144
+          ],
+          "round_trips": [
+            15
+          ],
+          "net_return": [
+            0.038103619450717385
+          ],
+          "max_drawdown": [
+            0.008878430957622196
+          ],
+          "daily_trade_rate": [
+            3.8571428571428568
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 8.370469873662264,
+        "threshold": 0.0056,
+        "metrics": {
+          "daily_sharpe": [
+            8.37490449977708
+          ],
+          "annual_round_trips": [
+            677.8571166992188
+          ],
+          "annual_one_way_trades": [
+            1355.7142857142858
+          ],
+          "round_trips": [
+            13
+          ],
+          "net_return": [
+            0.011220097136942053
+          ],
+          "max_drawdown": [
+            0.008869252229631197
+          ],
+          "daily_trade_rate": [
+            3.2857142857142856
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      }
+    ],
+    "parameters": 2369,
+    "training_loss": 0.40628114342689514,
+    "elapsed_seconds": 0.2714836999948602,
+    "peak_cuda_bytes": 55101440
+  },
+  {
+    "id": "deep_k4_seed11",
+    "kind": "deep",
+    "cycles": 4,
+    "seed": 11,
+    "threshold": 0.0028,
+    "validation_score": 33.07186563865828,
+    "validation": {
+      "daily_sharpe": [
+        33.07457913998117
+      ],
+      "annual_round_trips": [
+        677.8571166992188
+      ],
+      "annual_one_way_trades": [
+        1355.7142857142858
+      ],
+      "round_trips": [
+        13
+      ],
+      "net_return": [
+        0.04330991227288861
+      ],
+      "max_drawdown": [
+        0.005427002645779222
+      ],
+      "daily_trade_rate": [
+        3.4285714285714284
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    "threshold_trials": [
+      {
+        "score": 30.34043948017438,
+        "threshold": 0.0014,
+        "metrics": {
+          "daily_sharpe": [
+            30.344473312201853
+          ],
+          "annual_round_trips": [
+            677.8571166992188
+          ],
+          "annual_one_way_trades": [
+            1355.7142857142858
+          ],
+          "round_trips": [
+            13
+          ],
+          "net_return": [
+            0.039713689947736164
+          ],
+          "max_drawdown": [
+            0.008067664054947632
+          ],
+          "daily_trade_rate": [
+            3.4285714285714284
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 33.07186563865828,
+        "threshold": 0.0028,
+        "metrics": {
+          "daily_sharpe": [
+            33.07457913998117
+          ],
+          "annual_round_trips": [
+            677.8571166992188
+          ],
+          "annual_one_way_trades": [
+            1355.7142857142858
+          ],
+          "round_trips": [
+            13
+          ],
+          "net_return": [
+            0.04330991227288861
+          ],
+          "max_drawdown": [
+            0.005427002645779222
+          ],
+          "daily_trade_rate": [
+            3.4285714285714284
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 25.03513794831177,
+        "threshold": 0.0056,
+        "metrics": {
+          "daily_sharpe": [
+            25.039103141491605
+          ],
+          "annual_round_trips": [
+            625.7142944335938
+          ],
+          "annual_one_way_trades": [
+            1251.4285714285716
+          ],
+          "round_trips": [
+            12
+          ],
+          "net_return": [
+            0.03253039932529522
+          ],
+          "max_drawdown": [
+            0.007930386359670805
+          ],
+          "daily_trade_rate": [
+            3.142857142857143
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      }
+    ],
+    "parameters": 3953,
+    "training_loss": 0.40174850821495056,
+    "elapsed_seconds": 0.2502517999964766,
+    "peak_cuda_bytes": 55148032
+  },
+  {
+    "id": "deep_k4_seed29",
+    "kind": "deep",
+    "cycles": 4,
+    "seed": 29,
+    "threshold": 0.0014,
+    "validation_score": 30.25175113222712,
+    "validation": {
+      "daily_sharpe": [
+        30.254979076864018
+      ],
+      "annual_round_trips": [
+        625.7142944335938
+      ],
+      "annual_one_way_trades": [
+        1251.4285714285716
+      ],
+      "round_trips": [
+        12
+      ],
+      "net_return": [
+        0.051252126108710216
+      ],
+      "max_drawdown": [
+        0.0064558892737942575
+      ],
+      "daily_trade_rate": [
+        3.0
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    "threshold_trials": [
+      {
+        "score": 30.25175113222712,
+        "threshold": 0.0014,
+        "metrics": {
+          "daily_sharpe": [
+            30.254979076864018
+          ],
+          "annual_round_trips": [
+            625.7142944335938
+          ],
+          "annual_one_way_trades": [
+            1251.4285714285716
+          ],
+          "round_trips": [
+            12
+          ],
+          "net_return": [
+            0.051252126108710216
+          ],
+          "max_drawdown": [
+            0.0064558892737942575
+          ],
+          "daily_trade_rate": [
+            3.0
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 23.397841227137075,
+        "threshold": 0.0028,
+        "metrics": {
+          "daily_sharpe": [
+            23.4002633339472
+          ],
+          "annual_round_trips": [
+            521.4285888671875
+          ],
+          "annual_one_way_trades": [
+            1042.857142857143
+          ],
+          "round_trips": [
+            10
+          ],
+          "net_return": [
+            0.04773979772749515
+          ],
+          "max_drawdown": [
+            0.004844213620254667
+          ],
+          "daily_trade_rate": [
+            2.571428571428571
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 18.67051488143737,
+        "threshold": 0.0056,
+        "metrics": {
+          "daily_sharpe": [
+            18.674965200783454
+          ],
+          "annual_round_trips": [
+            469.28570556640625
+          ],
+          "annual_one_way_trades": [
+            938.5714285714287
+          ],
+          "round_trips": [
+            9
+          ],
+          "net_return": [
+            0.03117822035446638
+          ],
+          "max_drawdown": [
+            0.008900638692170393
+          ],
+          "daily_trade_rate": [
+            2.4285714285714284
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      }
+    ],
+    "parameters": 3953,
+    "training_loss": 0.3954327702522278,
+    "elapsed_seconds": 0.23909780001849867,
+    "peak_cuda_bytes": 55171584
+  },
+  {
+    "id": "deep_k4_seed47",
+    "kind": "deep",
+    "cycles": 4,
+    "seed": 47,
+    "threshold": 0.0056,
+    "validation_score": 35.457322435214785,
+    "validation": {
+      "daily_sharpe": [
+        35.46176926913387
+      ],
+      "annual_round_trips": [
+        625.7142944335938
+      ],
+      "annual_one_way_trades": [
+        1251.4285714285716
+      ],
+      "round_trips": [
+        12
+      ],
+      "net_return": [
+        0.0366511919278667
+      ],
+      "max_drawdown": [
+        0.008893667838168029
+      ],
+      "daily_trade_rate": [
+        3.0
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    "threshold_trials": [
+      {
+        "score": 31.477233501369223,
+        "threshold": 0.0014,
+        "metrics": {
+          "daily_sharpe": [
+            31.481659797269753
+          ],
+          "annual_round_trips": [
+            677.8571166992188
+          ],
+          "annual_one_way_trades": [
+            1355.7142857142858
+          ],
+          "round_trips": [
+            13
+          ],
+          "net_return": [
+            0.0413286969462443
+          ],
+          "max_drawdown": [
+            0.008852591801061793
+          ],
+          "daily_trade_rate": [
+            3.2857142857142856
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 34.59850149907752,
+        "threshold": 0.0028,
+        "metrics": {
+          "daily_sharpe": [
+            34.60292305572877
+          ],
+          "annual_round_trips": [
+            730.0
+          ],
+          "annual_one_way_trades": [
+            1460.0
+          ],
+          "round_trips": [
+            14
+          ],
+          "net_return": [
+            0.042348850189464216
+          ],
+          "max_drawdown": [
+            0.008843113302505978
+          ],
+          "daily_trade_rate": [
+            3.571428571428571
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      },
+      {
+        "score": 35.457322435214785,
+        "threshold": 0.0056,
+        "metrics": {
+          "daily_sharpe": [
+            35.46176926913387
+          ],
+          "annual_round_trips": [
+            625.7142944335938
+          ],
+          "annual_one_way_trades": [
+            1251.4285714285716
+          ],
+          "round_trips": [
+            12
+          ],
+          "net_return": [
+            0.0366511919278667
+          ],
+          "max_drawdown": [
+            0.008893667838168029
+          ],
+          "daily_trade_rate": [
+            3.0
+          ],
+          "liquidations": [
+            0
+          ]
+        }
+      }
+    ],
+    "parameters": 3953,
+    "training_loss": 0.40341970324516296,
+    "elapsed_seconds": 0.21302980001200922,
+    "peak_cuda_bytes": 55195136
+  }
+]

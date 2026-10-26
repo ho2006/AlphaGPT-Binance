@@ -22,6 +22,22 @@ class FuturesAccountingTests(unittest.TestCase):
         result = simulate(torch.tensor([[1.0], [-1.0]]), self.market([100, 100], [100, 100]), hold=1, cost=0.001)
         self.assertAlmostEqual(result["net_return"].item(), -0.002)
         self.assertAlmostEqual(result["daily_trade_rate"].item(), 9)
+        self.assertEqual(result["round_trips"].item(), 2)
+        self.assertEqual(result["annual_one_way_trades"].item(), 2 * result["annual_round_trips"].item())
+
+    def test_daily_sharpe_matches_independent_equity_calculation(self):
+        entries = [100 + i for i in range(19)]
+        exits = [price + (2 if i % 3 else -1) for i, price in enumerate(entries)]
+        result = simulate(torch.ones(19, 1), self.market(entries, exits))
+        daily = result["equity"][[5, 11, 17, 18], 0]
+        returns = daily / torch.cat((torch.ones(1), daily[:-1])) - 1
+        expected = returns.mean() / returns.std(unbiased=False) * 365 ** 0.5
+        self.assertAlmostEqual(result["daily_sharpe"].item(), expected.item())
+
+    def test_flat_sharpe_and_completed_round_trips_are_zero(self):
+        result = simulate(torch.zeros(12, 1), self.market([100] * 12, [100] * 12))
+        self.assertEqual(result["daily_sharpe"].item(), 0)
+        self.assertEqual(result["annual_round_trips"].item(), 0)
 
     def test_funding_sign_and_zero_activity_bonus_for_losing_churn(self):
         market = self.market([100] * 6, [100] * 6, [0.1] * 6)

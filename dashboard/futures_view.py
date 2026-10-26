@@ -23,6 +23,8 @@ def render(root):
     columns[1].metric("最大回撤", f"{result['max_drawdown'][0]:.2%}")
     columns[2].metric("日均单边交易", f"{result['daily_trade_rate'][0]:.2f}")
     columns[3].metric("双倍成本收益", f"{report['double_cost']['net_return'][0]:+.2%}")
+    if "daily_sharpe" in result:
+        st.caption(f"24 小时收益年化夏普 {result['daily_sharpe'][0]:.3f} · 年化完整往返 {result['annual_round_trips'][0]:.1f} 次 · 年化单边成交 {result['annual_one_way_trades'][0]:.1f} 笔。短于整年的样本按 365 天折算。")
     st.subheader("选中策略净值")
     curve = pd.read_csv(path.parent / "execution_targets.csv", parse_dates=["execution_time"])
     st.line_chart(curve.set_index("execution_time")[["equity"]])

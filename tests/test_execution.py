@@ -41,6 +41,12 @@ class NautilusExecutionTests(unittest.TestCase):
             expected = 10000 + sum(quantity * (arrays[1][rows, 0] - arrays[0][rows, 0] - arrays[2][rows, 0]))
             expected -= sum(abs(quantity - pd.Series(quantity).shift(1, fill_value=0).to_numpy()) * arrays[0][rows, 0] * 0.0007)
             self.assertAlmostEqual(result["final_balance"], expected, delta=0.02)
+            from execution.audit import audit
+
+            audited = audit(directory, root / "result", root / "targets.csv")
+            self.assertEqual(audited["complete_round_trips"], 2)
+            self.assertTrue(audited["balance_reconciled"])
+            self.assertAlmostEqual(audited["net_return"], result["net_return"], places=6)
 
 
 if __name__ == "__main__":

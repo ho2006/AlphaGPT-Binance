@@ -1,0 +1,6 @@
+{
+  "checkpoint_reload": true,
+  "consumed_input_hash_matches": true,
+  "target_quantities_match": true,
+  "equity_matches": true
+}

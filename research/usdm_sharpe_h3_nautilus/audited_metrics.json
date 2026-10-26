@@ -1,0 +1,14 @@
+{
+  "daily_sharpe_utc": 0.8357613157608149,
+  "risk_free_rate": 0,
+  "annualization_days": 365,
+  "complete_round_trips": 361,
+  "annual_round_trips": 447.16628959276017,
+  "fills": 722,
+  "annual_fills": 894.3325791855203,
+  "net_return": 0.12871518274439575,
+  "target_passed": false,
+  "fully_observed_calendar_year": false,
+  "years_observed": 0.8073059360730593,
+  "balance_reconciled": true
+}

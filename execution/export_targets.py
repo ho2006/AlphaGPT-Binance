@@ -30,7 +30,7 @@ def export(directory, experiment, output, candidate=False):
         design = torch.cat((x, torch.ones_like(x[..., :1])), dim=-1)
         prediction = design @ torch.tensor(config["weights"], dtype=torch.float64)
     start = int(data.dates.searchsorted(pd.Timestamp("2026-01-01", tz="UTC")))
-    outcome = simulate(prediction[start:], tuple(value[start:] for value in market), threshold=config["threshold"])
+    outcome = simulate(prediction[start:], tuple(value[start:] for value in market), threshold=config["threshold"], hold=model.get("hold", 6))
     if outcome["liquidations"].item():
         raise ValueError("Liquidated research candidate cannot be exported to execution")
     curve = pd.DataFrame({"execution_time": data.dates[start:] + pd.Timedelta(hours=4), "equity": outcome["equity"][:, 0].numpy()})

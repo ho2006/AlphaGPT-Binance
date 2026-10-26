@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "19ea6572-7303-4844-ad91-87cfbb411b49",
+  "status": "current",
+  "command": "deliver",
+  "type": "architecture",
+  "input": "C:\\dev\\AlphaGPT-Binance\\.archify\\architecture-orderflow-20261026-124047\\candidate.json",
+  "output": "C:\\dev\\AlphaGPT-Binance\\.archify\\architecture-orderflow-20261026-124047\\orderflow-architecture.html",
+  "specification": {
+    "sha256": "82da5605e845413d47467c37485cc44944e914c39aafed2ca173664d68e33654",
+    "bytes": 6217
+  },
+  "artifact": {
+    "sha256": "24751a87706a6226d9ce857d87a9ca20cfb4c9093b0574e272ce92a3a097c3f0",
+    "bytes": 828600
+  }
+}

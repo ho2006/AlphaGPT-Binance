@@ -1,0 +1,12 @@
+{
+  "engine": "nautilus_trader 1.231.0",
+  "mode": "historical_replay",
+  "fills": 22,
+  "final_balance": 10332.33467154,
+  "net_return": 0.033233467153999996,
+  "funding_pnl": 2.3596507924054775,
+  "failures": [],
+  "open_positions": 0,
+  "cost_assumption": "7 bp charged as fee including 2 bp slippage proxy",
+  "limitations": "Synthetic open-price ticks, current instrument filters, no order-book or exchange liquidation model"
+}

@@ -1,0 +1,187 @@
+{
+  "pooled_2021_2023": {
+    "daily_sharpe": [
+      1.9158762840648595
+    ],
+    "annual_round_trips": [
+      564.74072265625
+    ],
+    "annual_one_way_trades": [
+      1129.481435061883
+    ],
+    "round_trips": [
+      1646
+    ],
+    "net_return": [
+      2.159996584182278
+    ],
+    "max_drawdown": [
+      0.2770196584646929
+    ],
+    "daily_trade_rate": [
+      3.092589691367696
+    ],
+    "liquidations": [
+      0
+    ]
+  },
+  "six_training_folds": [
+    {
+      "daily_sharpe": [
+        3.1117420045995416
+      ],
+      "annual_round_trips": [
+        711.32373046875
+      ],
+      "annual_one_way_trades": [
+        1422.647385984427
+      ],
+      "round_trips": [
+        292
+      ],
+      "net_return": [
+        0.839434005643779
+      ],
+      "max_drawdown": [
+        0.2770196584646929
+      ],
+      "daily_trade_rate": [
+        3.8776418242491655
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    {
+      "daily_sharpe": [
+        2.7068579290606265
+      ],
+      "annual_round_trips": [
+        603.5902099609375
+      ],
+      "annual_one_way_trades": [
+        1207.1804170444243
+      ],
+      "round_trips": [
+        304
+      ],
+      "net_return": [
+        0.34855285903722
+      ],
+      "max_drawdown": [
+        0.1033149836653422
+      ],
+      "daily_trade_rate": [
+        3.2910244786944696
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    {
+      "daily_sharpe": [
+        2.5349698809270067
+      ],
+      "annual_round_trips": [
+        595.437744140625
+      ],
+      "annual_one_way_trades": [
+        1190.8755760368663
+      ],
+      "round_trips": [
+        295
+      ],
+      "net_return": [
+        0.3586020301738053
+      ],
+      "max_drawdown": [
+        0.09059231605161022
+      ],
+      "daily_trade_rate": [
+        3.257142857142857
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    {
+      "daily_sharpe": [
+        1.918249393857634
+      ],
+      "annual_round_trips": [
+        526.1559448242188
+      ],
+      "annual_one_way_trades": [
+        1052.3118766999094
+      ],
+      "round_trips": [
+        265
+      ],
+      "net_return": [
+        0.23948989908925467
+      ],
+      "max_drawdown": [
+        0.1097874559740235
+      ],
+      "daily_trade_rate": [
+        2.872166817769719
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    {
+      "daily_sharpe": [
+        1.9083148234817224
+      ],
+      "annual_round_trips": [
+        524.7926025390625
+      ],
+      "annual_one_way_trades": [
+        1049.5852534562212
+      ],
+      "round_trips": [
+        260
+      ],
+      "net_return": [
+        0.2017390260755081
+      ],
+      "max_drawdown": [
+        0.09745437946773772
+      ],
+      "daily_trade_rate": [
+        2.8589861751152075
+      ],
+      "liquidations": [
+        0
+      ]
+    },
+    {
+      "daily_sharpe": [
+        1.888007882184158
+      ],
+      "annual_round_trips": [
+        474.5331115722656
+      ],
+      "annual_one_way_trades": [
+        949.0661831368994
+      ],
+      "round_trips": [
+        239
+      ],
+      "net_return": [
+        0.15779328737661658
+      ],
+      "max_drawdown": [
+        0.06053757607846777
+      ],
+      "daily_trade_rate": [
+        2.5893019038984586
+      ],
+      "liquidations": [
+        0
+      ]
+    }
+  ],
+  "selection_changed": false
+}
