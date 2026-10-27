@@ -13,7 +13,7 @@ LABELS = {
     "online": "动态因子选择", "per_asset": "分品种选参", "policy": "收益优化",
     "balanced": "半年均衡训练", "daily": "每日交易研究",
 }
-COLORS = ["#79B6ED", "#7DD3B0", "#EDB779", "#AD9CDF"]
+COLORS = ["#FF9D28", "#47D7AC", "#69A9FF", "#DDA6ED"]
 
 
 def load_reports():
@@ -44,12 +44,15 @@ def training_status():
         return
     try:
         progress = json.loads(paths[0].read_text(encoding="utf-8"))
-        age = (datetime.now(timezone.utc) - datetime.fromisoformat(progress["updated_at"])).total_seconds()
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(progress.get("updated_at", datetime.fromtimestamp(paths[0].stat().st_mtime, timezone.utc).isoformat()))).total_seconds()
         state = progress["status"]
         labels = {"training": "CUDA 训练中", "validating": "验证中", "complete": "训练完成", "failed": "训练失败"}
         text = f"{labels.get(state, state)} · {paths[0].parent.name} · {progress.get('feature_group', '')} · 种子 {progress.get('seed', '—')}"
-        st.progress(min(1.0, max(0.0, progress.get("fraction", 0.0))), text=text)
-        st.caption(f"迭代 {progress.get('generation', 0):,} / {progress.get('generations', 0):,} · 已评估 {progress.get('evaluations', 0):,} 组权重 · 耗时 {progress.get('elapsed_seconds', 0):.1f} 秒")
+        st.progress(min(1.0, max(0.0, progress.get("fraction", progress.get("completed", 0) / max(1, progress.get("total", 1))))), text=text)
+        if "completed" in progress:
+            st.caption(f"已完成 {progress['completed']} / {progress['total']} 组模型")
+        else:
+            st.caption(f"迭代 {progress.get('generation', 0):,} / {progress.get('generations', 0):,} · 已评估 {progress.get('evaluations', 0):,} 组权重 · 耗时 {progress.get('elapsed_seconds', 0):.1f} 秒")
         if state in ("training", "validating") and age > 120:
             st.warning("训练进度超过两分钟未更新，请检查训练进程或日志。")
         if state == "failed":
@@ -68,27 +71,29 @@ def line_chart(frame, value, title, height=320):
     st.altair_chart(chart, width="stretch")
 
 
-st.set_page_config(page_title="币安因子研究", layout="wide", initial_sidebar_state="auto")
+st.set_page_config(page_title="AlphaGPT | 研究终端", layout="wide", initial_sidebar_state="expanded")
+from dashboard.terminal import theme
+from dashboard.workbench import orderflow_results, render as render_workbench
+
+theme()
+st.sidebar.title("AlphaGPT")
+st.sidebar.caption("BINANCE RESEARCH TERMINAL")
+page = st.sidebar.radio("工作区", ["训练工作台", "订单流研究", "历史回测"], key="workspace")
+st.sidebar.divider()
+if page == "训练工作台":
+    render_workbench(ROOT)
+    st.stop()
+if page == "订单流研究":
+    orderflow_results(ROOT)
+    st.stop()
 market = st.sidebar.radio("市场", ["现货", "U 本位合约"])
 if market == "U 本位合约":
     from dashboard.futures_view import render
 
     render(ROOT)
     st.stop()
-st.html("""<style>
-.stMainBlockContainer {padding-top: 2rem; padding-bottom: 2rem; max-width: 1600px;}
-h1 {font-size: 1.8rem !important; letter-spacing: -0.02em;}
-h2 {font-size: 1.25rem !important; margin-top: 1.2rem;}
-[data-testid="stMetricValue"] {font-variant-numeric: tabular-nums; font-size: 1.8rem;}
-[data-testid="stCaptionContainer"] {color: #B0BECF;}
-::selection {background: #355E84; color: #FFFFFF;}
-a {text-underline-offset: 0.2em;}
-@media (max-width: 700px) {.stMainBlockContainer {padding: 1rem;} h1 {font-size: 1.5rem !important;}}
-</style>""")
 reports, errors = load_reports()
 with st.sidebar:
-    st.title("AlphaGPT")
-    st.caption("Binance · 因子研究")
     if st.button("刷新实验", width="stretch"):
         st.rerun()
     if not reports:

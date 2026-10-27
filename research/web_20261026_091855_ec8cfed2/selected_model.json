@@ -1,0 +1,9 @@
+{
+  "cash": false,
+  "candidate": "recursive_k4_seed47",
+  "threshold": 0.0014,
+  "hold": 3,
+  "orderflow_sha256": "24743e6becd4b7a27591da2cb5c34f5967ac97917a954a191488e9a4b8cecec6",
+  "checkpoint": "recursive_k4_seed47.pt",
+  "research_only": true
+}
