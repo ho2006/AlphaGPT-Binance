@@ -1,9 +1,12 @@
-"""Verification of pure-CPU packaging, Python 3.13 lock, gitignore, and repo cleanup."""
+"""Verification of pure-CPU packaging, acyclic layers, Python 3.13 lock, gitignore, and cleanup."""
 
 from __future__ import annotations
 
+import ast
 import importlib
 import importlib.util
+import pkgutil
+import re
 import subprocess
 import sys
 import tomllib
@@ -12,46 +15,164 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+PACKAGE_ROOT = REPO_ROOT / "src" / "alphagpt_binance"
 
-NON_RESEARCH_MODULES = (
-    "alphagpt_binance",
-    "alphagpt_binance.runtime",
-    "alphagpt_binance.runtime.clock",
-    "alphagpt_binance.runtime.http",
-    "alphagpt_binance.data",
-    "alphagpt_binance.factors",
-    "alphagpt_binance.portfolio",
-    "alphagpt_binance.execution",
-    "alphagpt_binance.cli",
-    "alphagpt_binance.cli.main",
-)
+# Strict acyclic dependency ranks (ADR-0001, ADR-0002, #1):
+# lower layers must never import from higher layers.
+LAYER_RANK: dict[str, int] = {
+    "runtime": 0,
+    "data": 1,
+    "factors": 2,
+    "portfolio": 3,
+    "execution": 4,
+    "research": 5,
+    "cli": 6,
+}
+
+# Mapping from PEP 508 distribution names in pyproject.toml [research] to top-level import names.
+_DIST_TO_IMPORT: dict[str, str] = {
+    "scikit-learn": "sklearn",
+    "scipy": "scipy",
+    "torch": "torch",
+}
 
 
-def test_non_research_modules_import_cleanly_without_torch(
+def _discover_package_modules() -> list[str]:
+    import alphagpt_binance
+
+    modules = ["alphagpt_binance"]
+    for info in pkgutil.walk_packages(
+        alphagpt_binance.__path__,
+        prefix=f"{alphagpt_binance.__name__}.",
+    ):
+        modules.append(info.name)
+    return sorted(modules)
+
+
+def _is_cuda_optional_module(module_name: str) -> bool:
+    return (
+        module_name == "alphagpt_binance.research"
+        or module_name.startswith("alphagpt_binance.research.")
+        or module_name == "alphagpt_binance.factors.cuda"
+        or module_name.startswith("alphagpt_binance.factors.cuda.")
+    )
+
+
+def _layer_for_path(py_file: Path) -> str | None:
+    rel = py_file.relative_to(PACKAGE_ROOT)
+    if len(rel.parts) < 2:
+        return None
+    top = rel.parts[0]
+    return top if top in LAYER_RANK else None
+
+
+def _resolve_internal_import(current_module: str, node: ast.Import | ast.ImportFrom) -> list[str]:
+    targets: list[str] = []
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            targets.append(alias.name)
+        return targets
+
+    if node.level == 0:
+        if node.module:
+            targets.append(node.module)
+        return targets
+
+    parts = current_module.split(".")
+    base = parts[: -node.level] if node.level <= len(parts) else []
+    if node.module:
+        targets.append(".".join([*base, node.module]))
+    else:
+        for alias in node.names:
+            targets.append(".".join([*base, alias.name]))
+    return targets
+
+
+def _module_name_for_file(py_file: Path) -> str:
+    rel = py_file.relative_to(PACKAGE_ROOT).with_suffix("")
+    parts = ["alphagpt_binance", *rel.parts]
+    if parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts)
+
+
+def test_all_non_research_modules_import_cleanly_without_torch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Block torch explicitly to guarantee pure-CPU importability even if torch is ever installed.
     monkeypatch.setitem(sys.modules, "torch", None)
 
-    for module_name in NON_RESEARCH_MODULES:
+    discovered = _discover_package_modules()
+    non_cuda_modules = [name for name in discovered if not _is_cuda_optional_module(name)]
+
+    expected_roots = {f"alphagpt_binance.{layer}" for layer in LAYER_RANK if layer != "research"}
+    assert expected_roots.issubset(set(non_cuda_modules))
+
+    for module_name in non_cuda_modules:
         module = importlib.import_module(module_name)
         assert module is not None
 
     assert sys.modules.get("torch") is None
 
 
-def test_research_module_gates_optional_cuda_dependencies(
+def test_package_layers_are_acyclic_and_pure_cpu_layers_never_import_torch() -> None:
+    violations: list[str] = []
+
+    for py_file in sorted(PACKAGE_ROOT.rglob("*.py")):
+        source_module = _module_name_for_file(py_file)
+        source_layer = _layer_for_path(py_file)
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            for imported in _resolve_internal_import(source_module, node):
+                if (
+                    imported == "torch" or imported.startswith("torch.")
+                ) and not _is_cuda_optional_module(source_module):
+                    violations.append(f"{source_module} imports forbidden CUDA dep '{imported}'")
+
+                if source_layer is None or not imported.startswith("alphagpt_binance."):
+                    continue
+                target_parts = imported.split(".")
+                if len(target_parts) < 2:
+                    continue
+                target_layer = target_parts[1]
+                if (
+                    target_layer in LAYER_RANK
+                    and LAYER_RANK[target_layer] > LAYER_RANK[source_layer]
+                ):
+                    violations.append(
+                        f"{source_module} (layer '{source_layer}') imports upward from "
+                        f"'{imported}' (layer '{target_layer}')"
+                    )
+
+    assert violations == [], "\n".join(violations)
+
+
+def test_research_module_tracks_exact_pyproject_research_dependencies_and_gates_partial_install(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    manifest = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    declared_dists = [
+        re.split(r"[<>=!~;\s\[]", spec, maxsplit=1)[0].lower()
+        for spec in manifest["project"]["optional-dependencies"]["research"]
+    ]
+    expected_imports = {_DIST_TO_IMPORT.get(dist, dist) for dist in declared_dists}
+
     research = importlib.import_module("alphagpt_binance.research")
+
+    # Verify single-source-of-truth parity with pyproject.toml [research] when nothing is installed.
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: None)
+    assert set(research.missing_research_dependencies()) == expected_imports
+
+    # Verify partial install (only torch present) is still rejected until all [research] deps exist.
     monkeypatch.setattr(
         importlib.util,
         "find_spec",
         lambda name: object() if name == "torch" else None,
     )
-
     assert research.research_dependencies_available() is False
-    assert research.missing_research_dependencies() == ("scipy", "sklearn")
+    assert set(research.missing_research_dependencies()) == expected_imports - {"torch"}
 
     with pytest.raises(RuntimeError, match=r"\[research\]"):
         research.require_research_dependencies()
