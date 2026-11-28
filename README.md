@@ -1,439 +1,83 @@
 # AlphaGPT-Binance
 
-使用币安 BTCUSDT、ETHUSDT、BNBUSDT 现货及 USDT 本位永续合约行情训练和评估可解释的因子组合。训练仅支持 NVIDIA CUDA。
+Binance USDT-margined (USD-M) perpetual futures interpretable `Factor` research, `Purged Walk-Forward` validation, and unified `Broker` execution system.
 
-当前版本提供行情下载、因果特征、GPU 因子权重训练、时间隔离回测和研究看板。合约执行使用 NautilusTrader，已验证本地历史成交回放，并提供测试网节点构建函数；默认不连接账户，不启动实盘。公开行情不需要 API Key。
+All legacy spot code, static spot snapshots, DuckDB `aggTrades` experiments, black-box neural networks, NautilusTrader wrappers, archived experiment folders, and the Streamlit UI were retired on branch `refactor/usdm-v2` (and remain preserved in git history).
 
-## 当前结果
+## Architecture
 
-新增订单流 + DuckDB 试验已完成：28 天三币共 **75,011,988 条聚合成交**，8 种设置 × 3 个种子。验证选定的四轮循环候选在最后七天 NautilusTrader 回放净收益 **+3.32%**，22 笔成交、11 次完整往返，账目核对通过。仅为短样本探索，尚不能证明循环推理优于简单模型或全年达标。[试验结果](research/orderflow_pilot/report.md) · [实现与复现](#duckdb-订单流增强与循环模型试验)。
+The package (`src/alphagpt_binance`) follows an acyclic layered structure with strict pure-CPU isolation outside optional offline research:
 
-最新夏普目标研究完成 5 组实验、约 419 万组权重采样。找到训练期达标组合：NautilusTrader UTC 日收益夏普 **2.46**，完整日历年 2022 / 2023 分别 **431 / 402 次完整往返**；验证期夏普 **1.81**、2026 探索期 **0.84**，样本外尚未达到 2。[完整结果与因子权重](research/sharpe_target.md)。
+| Layer | Module | Responsibility | Runtime |
+|---|---|---|---|
+| Outer seams | `alphagpt_binance.runtime` | Injectable UTC `Clock` and `HttpTransport` seams | Pure CPU |
+| Data | `alphagpt_binance.data` | Survivorship-bias-free USD-M Parquet sync, validation, and dynamic `Universe` | Pure CPU |
+| Factors | `alphagpt_binance.factors` | Strictly causal `Factor` AST grammar, seed library, and NumPy evaluator | Pure CPU |
+| Portfolio | `alphagpt_binance.portfolio` | Cross-sectional `Factor Portfolio`, `No-Trade Band`, and `Risk Envelope` | Pure CPU |
+| Execution | `alphagpt_binance.execution` | Unified `Broker` (`BacktestBroker`, `DryRunBroker`, `BinanceLiveBroker`) and `Kill-Switch` | Pure CPU |
+| Research | `alphagpt_binance.research` | Optional CUDA `Factor` discovery, `Purged Walk-Forward`, `Baseline Suite`, and `Sealed Holdout` | Optional CUDA (`[research]`) |
+| CLI | `alphagpt_binance.cli` | Unified entry point (`alphagpt` / `alphagpt-binance` / `python -m alphagpt_binance`) | Pure CPU |
 
-快速导航：[安装](#环境与安装) · [现货训练](#训练与回测) · [合约与执行](#u-本位与-nautilustrader) · [看板](#研究看板) · [改进路线](#改善训练与交易效果的研究路线) · [订单流与循环推理](#循环推理与订单流可行性研究2026-10-25) · [测试](#验证) · [研究记录](research/README.md)。
+Canonical domain terminology is defined in [GLOSSARY.md](GLOSSARY.md), and core architectural decisions live in [docs/adr/](docs/adr/).
 
-已保存的公开行情和实验报告可以直接使用。按下文安装依赖后，使用虚拟环境中的 Python 运行 `python -m streamlit run dashboard/app.py --server.address 127.0.0.1 --server.port 8501`，浏览器打开 `http://127.0.0.1:8501`。首页可以直接更新数据、启动 CUDA 训练和查看后台日志。
+## Installation (Python 3.13)
 
-U 本位新增两轮训练（128 / 512 代）。验证排名最高的研究候选，在 NautilusTrader 2026 年历史回放中的净收益分别为 **+13.13% / +12.30%**，各产生 256 笔成交，资金费已扣除，无拒单、期末无持仓。它们的验证评分仍低于现金，正式选择均为空仓；不能把探索区间的正收益当作验证通过。详见 [合约与执行报告](research/usdm_results.md)。
+`pyproject.toml` locks Python `>=3.13,<3.14` and separates pure-CPU core dependencies from optional CUDA research tooling (`[research]`) and development tools (`[dev]`).
 
-第三轮加入 `weight_decay=0.02`，完成 512 代训练，按原验证规则选中第 64 代 flow 因子组（阈值 0.25、种子 11）。验证评分 **+0.001176**，四个验证段均盈利；选中模型在 NautilusTrader 探索回放净收益 **+13.31%**，264 笔成交，日均约 **0.89 次单边交易**，无拒单且期末全部平仓。向量回测最大回撤 **10.69%**，双倍成本净收益 **+10.29%**；六个交易起始偏移均盈利（+4.64% 至 +13.37%）。这是刚超过现金门槛的研究模型，验证优势很薄，尚未前向验证。[锁定结果](research/usdm_v3_regularized/futures_report.json) · [事件回放](research/usdm_v3_nautilus_selected/execution_report.json) · [敏感性](research/usdm_v3_regularized/diagnostics.json)。
-
-最新每日交易实验已完成：7 组因子、3 个种子、128/512/1536 代检查点，共评估 16,515,072 个权重样本。所有组的验证分数均低于现金，最终模型选择空仓，收益为 0，不计作盈利策略。各组锁定候选在 2026 年探索区间收益为 −2.36% 至 −17.19%，日均单边仓位变化约 0.39–0.55 次，尚未达到每日约一次且扣费盈利的目标。详见 [每日实验记录](research/daily_1536_verified/summary.md)。下表保留此前每七天调仓模型的结果。
-
-经过 8 轮优化，找到扣费后为正的因子组合，并在同一 GPU 上重新训练复现。扩展数据覆盖 2021 年至 2026 年 10 月，每个品种包含 12,726 根四小时 K 线。最终模型使用 2021–2023 年训练、2024–2025 年四个半年段选参，2026 年 1 月至 10 月 22 日为已反复查看的探索区间。
-
-| 2026 年探索回测指标 | 结果 |
-|---|---:|
-| 组合净收益 | **+5.91%** |
-| 10,000 USDT 初始资金 PnL | **+590.90 USDT** |
-| 最大回撤 | 13.30% |
-| 买入持有净收益 | -14.51% |
-| 双倍交易成本下净收益 | +4.33% |
-| 延迟一根 K 线执行 | +5.27% |
-
-BTC 为 −0.21%，ETH 为 −0.96%，BNB 为 +18.90%；组合收益主要由 BNB 贡献。四个验证段分别为 +53.42%、+7.23%、+14.38%、+18.86%。
-
-**这是探索性正 PnL，尚不能据此认定策略稳定盈利。** 42 种调仓起始偏移只有 21 种盈利，中位数 +0.18%；把持仓周期改为 6 天或 8 天，收益分别为 −1.22% 和 −4.84%。原始失败实验和本轮全部尝试均保留。详见 [最终研究报告](research/balanced_confirmed/report.md)、[敏感性结果](research/balanced_confirmed/robustness.json) 和 [实验记录](research/README.md)。
-
-## 环境与安装
-
-已验证：Windows、Python 3.14、RTX 5060 Ti 16 GB、PyTorch 2.9.1+cu130。需要兼容的 NVIDIA 驱动；训练在 CUDA 不可用时直接报错。
-
-在仓库根目录运行 PowerShell：
+### Pure-CPU Core + Dev (Windows / Linux)
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install torch==2.9.1+cu130 --index-url https://mirrors.nju.edu.cn/pytorch/whl/cu130 --extra-index-url https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt --index-url https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple
+py -3.13 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+```
+
+On Linux/macOS:
+
+```bash
+python3.13 -m venv .venv
+.venv/bin/python -m pip install -e ".[dev]"
+```
+
+### Optional CUDA Research Extra (Local NVIDIA GPU)
+
+On Windows, default PyPI distributes CPU-only PyTorch wheels. Install the CUDA-enabled PyTorch wheel from the official PyTorch CUDA index first (for example `cu128` or `cu130` for RTX 50-series GPUs), then install the `[research]` extra:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install torch --index-url https://download.pytorch.org/whl/cu128
+.\.venv\Scripts\python.exe -m pip install -e ".[research,dev]"
 .\.venv\Scripts\python.exe -c "import torch; assert torch.cuda.is_available(); print(torch.cuda.get_device_name())"
 ```
 
-南京大学镜像已实测下载成功。CUDA wheel 备用索引为 `https://mirror.sjtu.edu.cn/pytorch-wheels/cu130`。普通依赖可使用清华 PyPI 镜像。
+Local market data caches (`/data/`), runtime SQLite ledgers (`/.runtime/`, `/state/`, `*.sqlite3`), and experiment artifacts (`/artifacts/`, `/outputs/`, `/runs/`) are excluded from version control via `.gitignore`.
 
-## 下载行情
-
-```powershell
-.\.venv\Scripts\python.exe -m data_pipeline.run_pipeline --start 2023-01-01 --end 2026-10-23
-```
-
-- 使用币安官方 `https://data-api.binance.vision` 的公开 `/api/v3/klines` 接口。
-- `--end` 是 UTC 排他上限；省略时获取截至最新已收盘四小时 K 线的数据。
-- 文件保存为 `data/binance/<symbol>_4h.json`。仓库附带首次实验使用的公开行情快照。
-- 下载完成并验证全部品种后才写入文件。数据读取拒绝重复、缺口、错序、未收盘 K 线、无效 OHLCV 和时间轴不一致。
-- `data/binance_extended/` 保存新增的 2021 年起数据。少量历史 K 线提前收盘；只接受收盘时间落在所属四小时区间内、且整个区间已经结束的记录。
-
-重新下载扩展历史可使用 `--start 2021-01-01 --end 2026-10-23 --data-dir data/binance_extended`。实验文件记录数据哈希，重新下载后应核对哈希再比较结果。
-
-## 训练与回测
-
-每日交易研究使用独立入口，比较 7 组因子、3 个种子和 128/512/1536 轮 CEM 训练检查点。每天决策一次，组合日均单边仓位变化以 1 次为辅助目标，不强制平仓再开仓。训练计入成本，最终用四小时回测核算；实际频率与目标分别报告。
+## CLI Usage
 
 ```powershell
-.\.venv\Scripts\python.exe -m model_core.daily --checkpoints 128 512 1536 --population 512 --output-dir research/daily_new_run
+# Version & runtime health check
+.\.venv\Scripts\alphagpt.exe --version
+.\.venv\Scripts\alphagpt.exe health
+.\.venv\Scripts\alphagpt.exe health --json
+
+# Module invocation
+.\.venv\Scripts\python.exe -m alphagpt_binance --help
 ```
 
-新增因子及消融依据见 [六篇论文研究](research/papers_daily_factors.md)。输出增加 `progress.json`、`training_history.csv`、`candidates.json` 和分组锁定参数。中文看板提供策略表现、训练与消融、因子研究、实验档案四页；训练进度自动刷新，完成后点击“刷新实验”加载结果。日级训练评分采用日末回撤，最终评估采用四小时回撤。
+Registered command groups:
+
+- `health` — verify pure-CPU runtime readiness, Python version, UTC clock, and `[research]` availability
+- `data` — Binance USD-M Parquet market data synchronization and dynamic `Universe` queries (planned in `#3`–`#4`)
+- `research` — `Purged Walk-Forward`, `Baseline Suite`, and CUDA symbolic `Factor` discovery (planned in `#7`–`#8`)
+- `backtest` — standalone compounding `BacktestBroker` evaluation (planned in `#6`)
+- `trade --mode {dry-run,canary,live}` — unified `Broker` execution in `Dry-Run Mode`, `Canary Mode`, or `Live Mode` (planned in `#9`–`#11`)
+- `status` — inspect current equity, open positions, `Funding Settlement` ledger, and `Factor` attribution (planned in `#9`)
+
+## Verification
+
+Run the full test suite, strict type checker, and linter in the pure-CPU environment:
 
 ```powershell
-.\.venv\Scripts\python.exe -m model_core.adaptive --family balanced --data-dir data/binance_extended --output-dir research/my_run
+.\.venv\Scripts\python.exe -m pytest
+.\.venv\Scripts\python.exe -m mypy src tests
+.\.venv\Scripts\python.exe -m ruff check src tests
+.\.venv\Scripts\python.exe -m ruff format --check src tests
 ```
-
-输出目录必须不存在，以保留此前实验记录。训练和候选收益计算使用 CUDA FP64，不提供 CPU 训练回退。历史岭回归基线仍可通过 `python -m model_core.engine --output-dir research/baseline_run` 复现。
-
-### 特征与模型选择
-
-10 个特征包括 1/4/12/30 日动量、4/12/30 日均线偏离、短期反转、量价压力和主动买入压力。滚动计算只使用当时已知的收盘数据，标准化参数只在训练集拟合。
-
-最终模型将标准化后的 10 个因子线性加权，加上偏置；得分大于 0 时持有对应现货，否则持有现金。标准化只拟合 2024 年前的数据，标准化特征截断在 ±5。
-
-采用交叉熵优化方法（CEM）直接训练扣费后收益：每轮 256 个权重候选，取前 32 个更新分布，共 24 轮。将训练数据分成六个半年段，每段按 `log(净值) − 0.5 × 最大回撤` 评分，优化这些分数的均值与最差值之和，减少单轮上涨行情对训练的支配。
-
-比较 1、3、7、12 天持仓周期及 3 个固定随机种子，共 12 组训练设置。四个验证段按 `min(log净值) + mean(log净值) − 0.5 × max(回撤)` 选参，若都不优于现金则空仓。最终选择 7 天、随机种子 11；先保存参数，再评估 2026 年。模型文件记录精确权重、标准化参数和数据哈希。
-
-其他已测试方法保留在 `--family ridge|rules|risk|online|per_asset|policy`，相应运行命令见实验记录。
-
-### 资金与成本
-
-- 现货做多或持有现金，无杠杆；三个品种各获得初始资本的三分之一，独立复利。
-- 信号在 K 线收盘后确定，下根开盘交易；最终模型每 42 根四小时 K 线（7 天）更新仓位。
-- 计入每边 10 bp 手续费和 2 bp 滑点，包括首次建仓和最终平仓；另报告双倍成本结果。
-- 标签不跨入验证集，回测分割边界清空仓位。买入持有基准采用相同起止区间与成本。
-
-成本是研究假设，未使用账户实际费率或盘口冲击测量。2026 年测试结果已经查看；后续使用同一区间优化只能视为探索，还需要新的前向模拟验证。
-
-### 输出文件
-
-| 文件 | 内容 |
-|---|---|
-| `protocol.json` | 搜索前写入的参数空间、数据与源码 SHA256、运行环境 |
-| `selected_model.json` | 验证集选出的模型、特征顺序、标准化参数和数据 SHA256 |
-| `report.json` | 候选成绩、探索回测指标、月度收益、成本与敏感性结果 |
-| `report.md` | 可直接阅读的研究结论 |
-| `test_equity.csv` | 测试期组合与各品种净值、仓位及基准 |
-| `robustness.json` | 权重策略的调仓偏移、执行延迟、相邻周期和阈值敏感性 |
-
-## 研究看板
-
-```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements-optional.txt --index-url https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple
-.\.venv\Scripts\python.exe -m streamlit run dashboard/app.py --server.address 127.0.0.1
-```
-
-看板采用黑底、橙色操作强调和紧凑表格的终端风格。侧栏分为训练工作台、订单流研究和历史回测。
-
-1. **更新训练数据**：选择订单流增量或合约新快照、开始和结束日期，再点击“更新数据”。所有日期为 UTC，结束日期不含当日。订单流导入 BTC / ETH / BNB 官方聚合成交，校验归档并跳过已提交日期，写入 `data/orderflow.duckdb`；合约数据写入新的 `data/binance_usdm_<任务编号>`，保留已有快照。
-2. **启动新的训练**：选择完整合约数据集与训练方式。订单流训练支持划分训练、验证、探索日期，设置轮数、种子数量、订单流窗口和 4/12/24 小时决策间隔；合约因子搜索支持代数与种群预算。默认订单流训练为 40 轮、3 个种子、24 组模型。训练始终要求 CUDA。
-3. **任务监控**：每两秒刷新状态、进度和日志；支持选择历史任务与停止当前任务。后台进程独立于浏览器，刷新或关闭网页不会停止训练。任务状态与日志保存在 `.runtime/dashboard_jobs`，实验输出保存在独立的 `research/web_<任务编号>`。一次只运行一个由看板管理的任务，避免 GPU 竞争及 DuckDB 写锁冲突；自行从命令行启动的任务不受此锁管理。
-4. **查看结果**：任务结束后点击“刷新状态”；在订单流研究查看净值、扣费收益、完整往返、成本压力和模型对照，下载 JSON 报告。在历史回测中切换现货或 U 本位合约，查看已有报告及 NautilusTrader 执行记录。
-
-订单流训练前会检查三币种的逐日归档完整性，合约快照需额外覆盖至少 32 天特征预热和末尾 4 小时。顶部日期跨度不代表中间无缺失，最终以提交时校验为准。停止下载保留已提交日期，可重新提交相同区间续导；停止训练保留部分输出，重新训练会创建新目录。后台异常会显示失败或中断状态及错误日志。
-
-本地操作验证：通过网页完成一轮 24 组 CUDA 模型训练，并导入 2026-09-29 三币种共 2,659,390 笔成交。此验证证明操作链路可用，不代表模型通过新的独立样本评估。网页仅监听 `127.0.0.1`，没有加入账户交易入口或公网访问认证。
-
-## U 本位与 NautilusTrader
-
-合约历史独立保存在 `data/binance_usdm`，包括成交 K 线、标记价 K 线、资金费率和合约交易规则。下载使用币安公开 `fapi` 接口，默认拒绝覆盖已有目录。
-
-```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements-execution.txt --index-url https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple
-.\.venv\Scripts\python.exe -m data_pipeline.futures --data-dir data/binance_usdm_new
-.\.venv\Scripts\python.exe -m model_core.futures --data-dir data/binance_usdm_new --generations 512 --population 128 --output-dir research/usdm_new
-.\.venv\Scripts\python.exe -m execution.nautilus --data-dir data/binance_usdm_new --targets research/usdm_new/execution_targets.csv --output-dir research/usdm_new_execution
-```
-
-合约策略支持多、空、现金，可每 4/12/24 小时决策，默认每天一次，方向不变时保持合约数量。每币分配初始资本的三分之一，每次开仓名义金额为该份资金的 50%；不增加杠杆。每边成本假设 7 bp（手续费 5 bp、滑点代理 2 bp），按持仓方向计入资金费。以标记价区间极值检查 1% 维持保证金假设，触线按该币资金全部损失并停止交易处理；这是保守研究近似，不是币安分档强平引擎。
-
-每段奖励为 `log(净值) − 0.5×最大回撤 + 0.1×max(log净值,0)×min(日均交易,1) − 0.02×max(日均交易−1.5,0)`，总评分取各段均值加最差值。活跃奖励只在扣费盈利时生效且封顶，亏损候选不能靠刷交易次数胜过现金。新增已公布资金费因子，继续比较去重、资金流和相关性筛选因子组。
-
-`execution.export_targets` 可从锁定参数重算历史目标；默认导出选中策略，显式 `--candidate` 仅导出尚未通过门槛的研究候选用于审计。它不会发送订单。`execution.nautilus` 在 NautilusTrader 1.231.0 的本地保证金账户中处理目标数量，检查名义限额、数量步长和最小金额；反手先发 reduce-only 平仓，拒单后停止该策略追单。资金费由模拟模块记入账户。输出成交、持仓、账户 CSV 和执行报告。
-
-`execution.nautilus.build_testnet_node(strategies)` 只构建 Binance USDT_FUTURES / TESTNET 节点，不调用 `run()`。当前交付验证的是历史回放；实时因子更新、在线推理与恢复流程尚未接通，因此不要把历史目标 CSV 用作在线交易信号。测试网凭据由 NautilusTrader 环境变量机制读取，不写入代码或报告。
-
-执行回放使用历史开盘价合成事件而非逐笔订单簿，当前交易规则也不等于历史规则。早期每币 3,100 条资金费记录缺少结算标记价，使用同刻标记价 K 线开盘价估算；缺失费率不会补零。资金费事件在边界交易前结算，毫秒级发布延迟归并到结算小时。相关官方依据见 [合约研究报告](research/usdm_results.md)。
-
-## 正则化调优与候选审计
-
-### 夏普与交易次数目标
-
-支持直接优化日收益年化夏普，并对年化完整往返少于 300 次的候选扣分。验证先检查 `夏普 > 2 且年化完整往返 > 300`，再比较分段评分；探索结果只在锁定验证选择后计算。该门槛按完整往返计数，比一年 300 笔单边成交更严格；报告同时保留两种口径。训练参数不会保证达到该指标。
-
-```powershell
-.\.venv\Scripts\python.exe -m model_core.futures --objective sharpe --hold 3 --generations 512 --population 128 --weight-decay 0.02 --output-dir research/sharpe_new
-.\.venv\Scripts\python.exe -m execution.nautilus --targets research/sharpe_new/execution_targets.csv --output-dir research/sharpe_new_execution
-.\.venv\Scripts\python.exe -m execution.audit --execution research/sharpe_new_execution --targets research/sharpe_new/execution_targets.csv
-```
-
-`--hold 1|3|6` 分别每 4/12/24 小时决策。`--groups relative` 使用跨币相对动量、反转、主动买入不平衡与相对成交量；其余组延续原因子。相对值只使用同刻已收盘的三币数据。
-
-训练统计以不重叠的 24 小时净值收益计算，包含期末不足一天的收益；无风险利率为 0，收益均值除以总体标准差再乘 `sqrt(365)`，零波动按 0 处理。最终 `execution.audit` 依据 NautilusTrader 实际成交数量、价格、费用及资金费重建净值，核对期末账户余额，再按 UTC 自然日计算夏普。`audited_metrics.json` 明确实际完整往返数、年化次数、观察年数及是否达标；不足一年的折算不是已经观察到完整一年的成交。
-
-最新目标实验记录见 [夏普训练报告](research/sharpe_target.md)。没有通过两个指标的策略不会被称为达标模型。
-
-`--weight-decay` 仅在合约训练目标中减去该系数乘因子权重平方均值，偏置不受惩罚；验证仍使用相同扣费奖励，不降低现金门槛。默认 0 保留前两轮行为。第三轮使用 0.02：
-
-```powershell
-$env:OMP_NUM_THREADS='1'
-.\.venv\Scripts\python.exe -m model_core.futures --generations 512 --population 128 --weight-decay 0.02 --output-dir research/usdm_regularized_new
-.\.venv\Scripts\python.exe -m execution.nautilus --targets research/usdm_regularized_new/execution_targets.csv --output-dir research/usdm_regularized_execution_new
-```
-
-导出验证排名最高但未必通过现金门槛的研究候选，只用于历史审计：
-
-```powershell
-.\.venv\Scripts\python.exe -m execution.export_targets --experiment research/usdm_regularized_new --output research/usdm_regularized_new/candidate_targets.csv --candidate
-.\.venv\Scripts\python.exe -m execution.nautilus --targets research/usdm_regularized_new/candidate_targets.csv --output-dir research/usdm_regularized_candidate_execution_new
-```
-
-合约输出包括 `protocol.json`（预算与数据/源码哈希）、`candidates.json`（所有检查点）、`selected_model.json`（验证选择）、`futures_report.json`（报告）、`execution_targets.csv`（10,000 USDT 初始资金对应的历史目标）。执行目录含 `fills.csv`、`positions.csv`、`account.csv` 和 `execution_report.json`。
-
-## DuckDB 订单流增强与循环模型试验
-
-2026-10-26 开始实现此前的研究方案：新增 `data_pipeline.orderflow` 与 `model_core.orderflow`。当前接入币安 U 本位 **聚合成交 aggTrades**，使用 DuckDB 持久化；尚未接入 L2 盘口，也不启动在线交易。下方 10 月 24–25 日研究章节保留为方案背景，其“尚未实现”描述以本节实施范围为准。
-
-### 数据持久化
-
-安装更新后的 `requirements.txt`，其中固定 `duckdb==1.4.4`。历史四小时价格、标记价和资金费仍从既有 JSON 快照读取；本轮新增订单流直接读写 `data/orderflow.duckdb`，没有迁移或覆盖旧数据。
-
-| DuckDB 表 | 内容 |
-|---|---|
-| `agg_trades` | 原始聚合成交编号、价格、数量、成交时间、买方 maker 标记 |
-| `flow_1m` | 一分钟 OHLC、成交量、主动方向量差、成交额平方和、聚合成交条数 |
-| `imports` | 品种与 UTC 日期、来源 URL、归档 SHA256、记录数、首尾编号及时间 |
-
-下载官方日归档并验证 `.CHECKSUM`，每个品种每天以单个事务提交。重复导入已提交日期会跳过；不同校验和的同日归档不得覆盖，应另建数据库。导入校验编号重复、连续性、跨日衔接、时间范围与有效数值；失败回滚。聚合成交条数不等于原始委托数量。`is_buyer_maker=true` 按主动卖出计算。
-
-```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt --index-url https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple
-.\.venv\Scripts\python.exe -m data_pipeline.orderflow --start 2026-09-01 --end 2026-09-29 --database data/orderflow.duckdb
-```
-
-`--end` 为 UTC 排他上限。中断后可以重复运行同一下载命令继续；已提交归档保持锁定，不会自动刷新为上游修订版。数据库与 WAL 已被 Git 忽略，应单独备份；训练前完成导入并关闭写入连接，避免跨进程读写锁冲突。程序下载后只保留 DuckDB 中的原始成交和校验记录，临时 ZIP/CSV 自动清理。
-
-### CUDA 对照与输出
-
-每个四小时决策点读取此前 60 个已完成分钟的成交流，构造主动量差、成交强度、分钟收益/振幅与成交规模离散度，并与既有趋势、波动、资金费因子融合。缺失分钟直接拒绝，不填零。交易仍默认每 12 小时决策；这是订单流过滤中低频持仓的实验，不是高频盘口交易。
-
-固定比较八种设置、三个种子：原因子线性、仅订单流线性、融合线性、GRU、共享权重递归 1/2/4 轮，以及四层不共享权重的更新对照。后者仅匹配更新次数，不宣称已经严格匹配 GPU 耗时。递归更新采用固定输入和隐状态，区别于 GRU 的跨时间记忆；不使用语言模型自评标签。
-
-```powershell
-.\.venv\Scripts\python.exe -m model_core.orderflow --database data/orderflow.duckdb --start 2026-09-01 --validation-start 2026-09-15 --test-start 2026-09-22 --end 2026-09-29 --epochs 40 --output-dir research/orderflow_pilot
-.\.venv\Scripts\python.exe -m execution.nautilus --targets research/orderflow_pilot/execution_targets.csv --output-dir research/orderflow_pilot_nautilus
-.\.venv\Scripts\python.exe -m execution.audit --execution research/orderflow_pilot_nautilus --targets research/orderflow_pilot/execution_targets.csv
-```
-
-训练仅支持 CUDA；使用 Huber 损失预测未来持有区间价格收益减有符号资金费，再以预计往返成本门槛决定方向。归一化只拟合训练样本，训练标签不跨入验证段。固定轮数训练结束后，验证集选择阈值和模型；验证扣费收益不为正或存在清算的候选不推进，最终仍可选择现金。回测复用原有每边 7 bp、每币初始资本 50% 开仓名义金额及保证金近似。
-
-实验目录保存 `protocol.json`（日期、预算、归档与实际输入数组哈希、标准化）、每个候选的 `.pt` 权重、`candidates.json`（所有验证阈值）、`selected_model.json`、`orderflow_report.json`、`report.md` 及历史目标 CSV。正式选择在探索结果计算前写入；`research_candidate_targets.csv` 仅供最佳验证研究候选审计，不能将它当作通过门槛的策略。神经模型权重不能交给旧的线性 `execution.export_targets` 入口；使用本入口产生的目标 CSV 进行回放。
-
-首轮只有 28 天数据，其中探索期 7 天，且行情期间此前被查看。结果用于验证数据、训练与回放链路，不足以判断稳定夏普、全年交易次数或实盘收益。仍需更长滚动窗口、冻结后的新行情验证和真实盘口执行检验。官方数据字段与校验说明见 [Binance Public Data](https://github.com/binance/binance-public-data#futures)。
-
-## 改善训练与交易效果的研究路线
-
-以下为 2026-10-24 的研究建议，**尚未实现或重新训练验证**。适用范围为 BTC、ETH、BNB 的币安 U 本位合约，训练继续只使用 CUDA，最终成交审计继续使用 NautilusTrader。
-
-### 从现有结果判断优先级
-
-同一锁定的 12 小时决策组合，成交审计夏普从训练期 **2.46** 降至验证期 **1.81**、2026 探索期 **0.84**。探索期已有 361 次完整往返，折算约 447 次/年；频率已超过目标，但夏普没有达标。4 小时组合探索期夏普约 0.81，提高交易频率也未明显改善。这提示泛化和成本后的信号质量比继续增加搜索次数更值得优先验证，并不证明某一种改进一定有效。原始依据见 [夏普研究记录](research/sharpe_target.md)。
-
-目前模型是固定标准化参数、固定权重与开仓名义金额的线性组合；市场波动和因子有效性可能变化。约 419 万组权重采样增加了找到历史高分组合的机会，也扩大了选择偏差。下一轮不以“训练夏普继续升高”作为成功标准。
-
-| 优先级 | 要回答的问题 | 最小对照实验 |
-|---|---|---|
-| P0 | 两条评估路径的日收益是否完全同口径？ | 统一日界线、期末零碎时段、费用与完整往返统计 |
-| P1 | 固定多年参数是否失效？ | 原模型与按季度滚动重训比较 |
-| P2 | 风险集中或无效换手是否侵蚀收益？ | 分别加入滞后波动率仓位、成本门槛与进出场滞回 |
-| P3 | 信号不足还是模型容量不足？ | 因子组消融后，再比较正则化线性模型和小型 MLP |
-| P4 | 回放利润能否经受真实执行约束？ | 更细行情、成本与延迟压力、冻结后的前向模拟 |
-
-### 先统一评价与达标含义
-
-训练当前以每六根四小时净值抽样计算收益，含末尾不足一天的时段；成交审计按 UTC 日期取最后一条净值。按日期聚合不等于恰好在 UTC 00:00 估值，两者也不保证使用相同端点。建议先统一为 UTC 00:00 的组合权益，包含未实现盈亏、手续费和资金费，只用完整 24 小时收益计算主夏普；零碎首尾收益计入总 PnL 并单列。保留无风险利率 0、总体标准差和年化系数 `sqrt(365)`，让差异可以逐笔解释。
-
-交易频率同时报告成交笔数、完整往返数、每个完整日历年次数和不足一年的年化折算；部分成交不能被当作多次独立策略交易。沿用当前更严格的**三币组合每年超过 300 次完整往返**，并列出各币贡献，不把这一目标误写为每币 300 次或已经完成一年观测。
-
-当前选择逻辑会优先选择通过目标的候选；没有候选通过时，仍可能保存评分为正的最佳研究模型。因此 `selected_model.json` 的存在不代表夏普和频率双达标。建议将“研究候选”与“允许进入下一阶段的模型”分别标记，并始终保留空仓基准。
-
-### 用滚动验证检查泛化
-
-1. 预先固定滚动方案：分别比较过去 12 / 24 个月训练，随后 3 个月内层验证，接下来 3 个月外层评估；每季度滚动一次。可从 2024 年第一季度开始，到 2025 年末形成八个外层季度。每个季度的标准化、相关性筛选、阈值和模型选择只能使用该季度之前的数据。
-2. 不随机打乱金融时间序列。若增加未来收益标签，删除跨越训练与验证边界的标签；隔离长度按真实标签预测范围确定。12 小时决策间隔不代表最多持仓 12 小时，不能机械用它替代标签隔离长度。特征预热可以读取过去行情，不能读取未来数据。
-3. 按时间拼接外层净值，明确模型切换时的持仓处理并扣除真实换仓成本；不能每季度重置资金后直接拼收益，或忽略切换成本。报告各季度、各币和完整组合结果，检查利润是否集中在单一阶段。
-4. 2024–2026 年数据已参与多轮选择，上述历史滚动结果只能诊断稳健性。真正新增证据来自方案、参数与数据截止点冻结之后新到达的行情。先进行 8–12 周前向模拟观察执行和漂移；这一时长不足以确认全年频率或稳定夏普，全年次数需完整一年观察。
-
-### 调整目标函数与交易决策
-
-**交易次数宜作为筛选条件，而不是持续奖励。** 当前夏普目标对低于 300 次年化往返扣分，可能让优化器以低质量交易换取分数。对照实验可先优化扣费、资金费后的分段收益质量，再筛选满足频率约束的候选；若全部不满足，应报告失败，不能通过强制反复开平仓凑数。
-
-可预登记一个稳健评分作为实验起点：`各段夏普中位数 − 0.5×夏普四分位距 − 0.5×最差段最大回撤`。系数只是待验证假设，不是已证明最优参数；应与现有目标在相同预算下比较。所有评分以净收益计算；额外换手惩罚属于正则化，必须单列，避免把同一手续费重复扣成经济成本。
-
-交易侧优先试两项独立改动：
-
-- **进出场滞回：** 开仓所需信号强于继续持仓所需信号，减少阈值附近反复切换；风险退出仍可立即发生。对比 4 / 12 / 24 小时决策，不能只挑最好起始相位。
-- **成本门槛：** 只有预测持有期收益超过预计往返手续费、滑点、资金费及误差余量时才开仓。当前每边 7 bp 假设意味着往返约 14 bp，尚未包含资金费；原始因子分数不是收益率，必须先在训练数据中校准，不能直接与 bp 比较。资金费可能收入也可能支出，未知未来费率不能用于当时决策。
-
-### 仓位与因子如何增减
-
-仓位先比较固定金额与滞后波动率缩放：用已收盘历史估计风险，波动升高时降低名义金额，并设置仓位上限和再平衡容忍区间。第一轮保留现有组合总敞口上限，不靠提高杠杆增加收益。新增数量调整必须计入费用；三个币高度相关，还需查看组合共同方向风险，不能把三个仓位当成三个独立风险来源。波动率缩放的研究依据见下方 DMN 论文，但本项目是否受益仍需对照。
-
-| 因子族 | 建议 | 主要验证点 |
-|---|---|---|
-| 多周期趋势 | 保留 1/4/12/30 日动量和均线偏离作为基线，再按族删减 | 冗余因子是否只提高训练成绩；短长周期是否互补 |
-| 短期反转 | 单独比较启用和关闭，不直接与趋势混成大搜索空间 | 反转收益能否覆盖双边成本和下一根开盘执行 |
-| 资金流 | 消融主动买入不平衡、量价压力、相对成交量 | 增量是否跨季度成立，而非仅一个币有效 |
-| 资金费与基差 | 先验证已公布资金费；基差仅在现货与合约时间对齐后加入 | 发布时点可用性、收益包含资金费后是否仍有预测增量 |
-| 风险状态 | 将滞后波动率、下行波动、区间振幅优先用于风险控制对照 | 是否只是降低仓位；与同风险基线比较 |
-| 跨币相对值 | 保留小规模消融，暂不扩大复杂横截面网络 | 三币高度相关，既有 relative 组未通过验证 |
-
-没有可靠历史的持仓量或盘口数据暂不加入，缺失不能补零伪造信号。早期资金费结算标记价使用估算，应按数据质量阶段分组复核。增加 1 分钟或逐笔行情优先用于检验成交和滑点，不必同步提高策略决策频率。
-
-### 模型与 CUDA 预算
-
-推荐顺序是**正则化线性组合 → 单隐藏层小型 MLP → 少量互补策略组合**。小型 MLP 可先限制为 16–32 个隐藏单元，比较预测未来净收益/风险再决策与直接优化收益目标两种方式；训练中的平滑仓位近似必须回到真实离散交易规则审计。三币样本共享市场状态，不能按三倍独立样本估算容量。
-
-组合只在趋势、反转、资金费等策略具有不同历史盈亏路径时尝试；先限定 2–3 个成员，权重只能由过去数据拟合。不能依据已看过的 2026 年表现挑成员或调整权重。暂不优先引入大型 Transformer 或 PPO：当前信号、样本与成交环境仍有未解决的问题，更大模型增加的搜索自由度未必带来可验证收益。浅层模型的论文依据见下方 STM。
-
-CUDA 优先用于批量候选评分、复用因果特征与多种子对照。建议预登记每个实验族最多 4 个配置、每配置 3 个种子，固定 64/128/256 代检查点；只有内层验证学习曲线仍改善时，才在预先约定的预算内扩展到 512 代。不要根据外层评估结果决定延长训练。保存全部配置、检查点和失败结果，不能只保存最高夏普。
-
-### 可执行的下一轮实验顺序
-
-| 实验 | 唯一主要变化 | 对照与继续条件 |
-|---|---|---|
-| E0 | 统一统计端点并复算现有锁定模型 | 两套台账收益可对账，先解释口径差异 |
-| E1 | 季度滚动重训 | 对比冻结线性模型；外层多个季度改善才保留 |
-| E2 | 滞后波动率仓位 | 与同资金、同风险约束基线比较，计入再平衡费用 |
-| E3 | 滞回和成本门槛分别消融 | 换手减少后净收益质量改善，频率仍满足目标 |
-| E4 | 因子族逐一移除或加入 | 只保留跨季度有稳定增量的因子族 |
-| E5 | 小型 MLP | 同数据、同搜索预算胜过正则化线性模型才继续 |
-| E6 | 互补策略组合 | 验证收益相关性与组合增量，不能只增加策略数量 |
-
-每项先单独对照，再组合已经保留的改动；使用相同交易日期、特征预热、资本、成本和成交规则。改进应体现为滚动外层结果更稳定、回撤可接受，而不是一个高分窗口。若增加模型容量或频率只能改善训练分数，停止该方向，保留失败记录。
-
-最终目标仍为经成交审计的组合日收益夏普大于 2、完整年超过 300 次往返；不足一年只能报告折算。另报告双倍成本、执行延迟、起始相位、种子及单币贡献压力结果；双倍成本至少保持净收益为正是额外研究筛选条件，不意味着保证夏普仍大于 2。用保留时间相关性的分块重采样报告夏普不确定性；点估计过 2 不等于置信区间下界过 2。
-
-DSR/PBO 可辅助衡量选择偏差，但约 419 万个相关权重样本不能直接当作同样数量的独立试验。应保存候选收益序列、实验族、种子、检查点和筛选历史，说明有效试验数量估计的不确定性。
-
-执行审计应进一步覆盖更细粒度行情、实际价差与冲击、数量舍入、拒单、部分成交、延迟和资金费边界。当前合成开盘事件能验证账目一致，不能验证真实成交质量；改用限价单也不能直接假设全部以 maker 费率成交。实施时以固定的 NautilusTrader 1.231.0 接口为准。通过历史研究后再做冻结参数的前向模拟，当前没有接通在线因子与推理，不能将研究方案视作已经可上线。
-
-### 论文依据与适用边界（研究建议，尚未实现）
-
-以下一手资料用于设计后续对照实验；论文结果不能保证本项目取得样本外夏普大于 2，也不能替代 BTC、ETH、BNB U 本位合约的独立验证。
-
-- **记录全部试验并校正筛选偏差。** [Deflated Sharpe Ratio 原文](https://www.davidhbailey.com/dhbpapers/deflated-sharpe.pdf)讨论多重试验选择偏差与非正态收益。建议保留失败配置及收益序列，用 DSR 辅助判断最优夏普是否可信；相关候选不能直接视为同等数量的独立试验，DSR 也不是未来收益保证。
-- **评估整个搜索过程的过拟合。** [The Probability of Backtest Overfitting](https://scholarworks.wmich.edu/math_pubs/42/)提出以组合对称交叉验证（CSCV）估计回测过拟合概率。建议将其作为候选集合的补充诊断；项目仍需按时间前向验证，反复用于调参的 2026 年数据不能恢复为未触碰测试集。
-- **先检验波动率配置与换手惩罚。** [Enhancing Time Series Momentum Strategies Using Deep Neural Networks](https://arxiv.org/html/1904.04912v2)在 88 个连续期货合约上研究波动率缩放、直接优化夏普及换手正则化，报告部分优势可维持到 2–3 bp 成本。其成本口径须核对，不能直接外推到本项目单边 7 bp；应分别验证风险缩放和换手惩罚的增量，而非据此认定增加神经网络必然有效。
-- **浅层跨资产模型值得小规模对照。** [Spatio-Temporal Momentum: Jointly Learning Time-Series and Cross-Sectional Strategies](https://arxiv.org/abs/2302.10175)使用单个全连接层，在 46 只美国股票与 12 个股指期货上研究跨资产信号，报告 L1 与换手正则化及 5–10 bp 成本情景的结果。本项目只有三个高度相关币种，横截面信息量有限；论文的股票、金融期货结果不是本项目验证。
-- **执行模型必须单独验证。** [NautilusTrader 官方回测说明](https://nautilustrader.io/docs/latest/concepts/backtesting/)将数据粒度、订单撮合、K 线事件顺序、滑点及成交模型列为回测的重要组成。建议检验成交假设与真实行情粒度；最新版文档的接口应与本项目固定版本核对，共用回测和实盘核心组件不等于自动具备真实成交质量。
-
-## 循环推理与订单流：可行性研究（2026-10-25）
-
-**有潜在改善空间，但优先级应是订单流数据增量、时序模型、最后才是多轮循环推理。** 当前模型已经使用 K 线聚合的主动买入压力等因子，新增订单流的价值在于保留成交方向、强度和先后次序；完整盘口还可提供价差与流动性状态。重复处理同一份输入不会创造新信息，只可能改善模型对已有信息的表达。以下是研究设计，未接入数据、未修改模型、未运行新实验。
-
-### “循环推理”应拆成三种机制
-
-| 机制 | 含义 | 对本项目的判断 |
-|---|---|---|
-| 跨时间循环 | GRU/LSTM 按时间更新状态，记住过去的成交序列 | 最适合先作为订单流基线，检验序列顺序是否有用 |
-| 同一时刻递归细化 | 固定当时输入，共享网络重复更新隐状态，再输出预测 | 可以做 1/2/4 轮对照，但需要证明优于相同计算预算的普通网络 |
-| 反复训练或自我评判 | 反复用回测结果调参，或把模型自己的回答当标签 | 不是新增市场证据；不能用自评替代未来真实行情标签 |
-
-[TRM：Less is More](https://arxiv.org/abs/2510.04871)研究小网络的递归推理，实验是 Sudoku、Maze、ARC 等任务，并非金融价格预测。它提供共享参数、多轮状态更新的设计启发，不能据此推断加密交易夏普会上升。[DeepLOB](https://arxiv.org/abs/1808.03668)使用卷积提取盘口结构、LSTM 提取时间依赖，在股票盘口任务上验证预测能力；预测准确率不能直接换算成本项目扣费后的 PnL。
-
-这里推荐数值序列模型，不先把逐笔行情转成自然语言交给大语言模型反复解释。市场未来具有噪声，通常没有像解谜那样可即时验证的唯一正确答案；推理轮数应作为有上限的计算预算，而不是“想得越久越可靠”。
-
-### 喂什么数据，分别能学到什么
-
-| 输入层次 | 可提取的信息 | 无法据此推断的内容 |
-|---|---|---|
-| 现有 4 小时 OHLCV、主动买入量、资金费 | 趋势、波动、聚合资金流与持仓成本背景 | 窗口内成交顺序、真实买卖价差、挂撤单路径 |
-| 聚合成交 aggTrades | 主动买卖量差、成交到达强度、价格响应、成交规模分布 | 全量订单消息、未成交挂单、撤单、完整盘口 |
-| 最优买卖报价及数量 | 价差、最优档失衡、报价变化 | 更深档流动性和真实队列位置 |
-| 连续 L2 快照与增量 | 多档深度、盘口形状、价位流动性变化 | 每个订单的身份、精确队列、隐含流动性；L2 不等于 L3 |
-
-先用成交数据构造主动买卖不平衡 `(主动买量−主动卖量)/(总量+epsilon)`、每秒成交强度、成交规模分位数、滞后价格冲击，并按 1 分钟聚合，再形成 5/15/60 分钟上下文。数字是首轮候选，不是已确定最优参数。聚合成交记录数不等于原始订单数，不应命名为“机构下单次数”。
-
-有连续盘口后，再加入相对价差、多档深度失衡、最优档 OFI 与微价格。成交买卖量差与盘口 OFI 应分别命名；[Cont、Kukanov、Stoikov](https://arxiv.org/abs/1011.6402)研究的是最佳买卖档供需变化与短时价格变化的关系，包含订单簿事件，并非仅对成交量求差；该关系也不能直接证明未来方向可交易。只凭聚合 L2 数量减少，不能精确判定哪一笔撤单或主动成交导致了变化。
-
-不建议直接丢弃原有因子。先比较“原因子”“仅订单流”“原因子加订单流”三组。慢分支保留趋势、波动和已知资金费，快分支提取订单流，再由小型预测头输出预期收益、风险或是否适合执行。对于约每日一次的交易目标，订单流首先可以用作开仓过滤和执行择时；秒级预测优势未必能持续 12–24 小时。执行择时实验须设定最大等待时间，并记录未成交机会成本，不能事后选择窗口内最优价格。
-
-### 数据质量比循环次数更先决定可信度
-
-历史成交与盘口需分别检查三币覆盖日期、缺口、重复和时间戳单位；历史行情归档不能默认拥有本地接收时间。实时采集应同时保存交易所事件时间、接收时间及序列号，研究回放注明历史延迟是假设还是实测。只允许使用决策时已经收到、窗口已经完成的数据，跨币对齐不能用未来记录回填。
-
-盘口必须从快照和连续增量重建；断线或序列不连续时停止生成可交易信号，重新同步后再预热。深度缺口不能填零当作流动性消失。报价、成交和资金费事件的排序需要统一；当前四小时合成开盘成交回放不足以评估秒级订单流策略。
-
-首轮可核查三币各 7 天样本的数据体积、解析吞吐与完整性，再决定扩展区间；7 天只能用于管线验收，不能用于策略有效性结论。完整研究应覆盖多种波动和方向状态。若只有近期盘口，只能在共同覆盖期重跑所有基线，不能把近期订单流模型直接与多年 K 线回测比较。
-
-### 最小循环模型与训练方式
-
-建议从 32–64 维小型 GRU 或因果时序卷积基线开始，序列窗口先固定为过去 60 个一分钟样本；盘口分支有合格数据后再单独加入。所有尺寸和窗口都属于待验证预算。CUDA 负责训练，按时间分块读取数据，不把数年原始事件一次装入显存；先测吞吐、显存和端到端延迟，再决定批量大小。
-
-递归实验可定义固定输入编码 `e_t`，初始化 `z_0`，使用同一组参数计算 `z_(k+1)=F(e_t,z_k)`，最后输出收益与风险预测。首轮限定 `K=1/2/4`，并显式区分跨时间记忆状态与同一时刻的递归状态。它是受递归推理启发的小模型对照，不宣称复现 TRM。
-
-先对固定有限轮数展开反向传播，预测真实未来收益或方向并校准概率；中间轮监督作为后续独立消融，不同时引入自适应停止、在线更新和强化学习。未来标签只出现在训练损失中，不能回灌进模型的隐状态或推理输入；推理时也不能访问未来实际盈亏来决定何时停止循环。跨时间训练可采用截断反向传播，但批次和验证边界的状态重置、历史预热规则必须固定，禁止从未来批次携带状态。
-
-可先用 5/15/60 分钟未来收益衡量短期信息，再独立评价其对既有 12 小时决策的增量。预测收益使用可执行价格或明确标为中间价研究标签；费用、价差和资金费在交易损益中核算。中间价分类准确率、交叉熵和方向命中率仅作辅助，核心仍是扣费组合收益、回撤和完整往返次数。收益标签重叠需按最长预测范围隔离，不能随机拆分相邻事件。
-
-### 区分“数据有效”与“多想几轮有效”的对照
-
-| 实验 | 输入和模型 | 要回答的问题 |
-|---|---|---|
-| O0 | 同一覆盖期的现有因子与线性模型 | 新旧实验是否可比？ |
-| O1 | 加入聚合成交特征，仍用线性模型 | 新数据是否已提供成本后增量？ |
-| O2 | 原因子加成交序列，单次 GRU/时序卷积 | 序列结构是否优于聚合特征？ |
-| O3 | 与 O2 同输入，递归 1/2/4 轮 | 递归细化是否有独立增量？ |
-| O4 | 仅订单流与混合输入分别消融 | 是否确实适合替代原输入，还是融合更好？ |
-| O5 | 合格连续盘口加入后，重复最佳基线对照 | L2 的增量是否足以抵偿采集与执行复杂度？ |
-
-O3 除参数量相近的对照外，还需与计算量或 GPU 时间相近的非递归模型比较，记录训练成本、峰值显存和推理 P50/P95 延迟。否则增加计算带来的收益容易被误认为递归结构收益。用相同日期、成本、持仓约束与滚动划分，预登记每种设定 3 个种子和固定搜索上限；由内层验证选择轮数，外层窗口只评价一次。
-
-继续标准是多个滚动窗口出现稳定的成本后增量，且延迟、回撤与交易频率没有抵消收益。新增盘口会改变可观察成交成本：固定单边 7 bp 可保留作统一比较，另以报价、深度和延迟重放；避免既把价差滑点嵌入成交价、又重复扣同一滑点代理。不能假设限价单全部成交或天然免除逆向选择。
-
-若 O1 没有增量，先检查标签期限、覆盖与数据质量；若 O2 有效而 O3 无效，保留简单时序模型。若仅分类准确率上升，扣费 PnL 没有改善，判定交易实验未通过。最终仍需统一 UTC 日收益审计、未参与调参的新行情前向验证，并分别核验夏普大于 2 与全年超过 300 次完整往返；任何论文或循环轮数都不能保证这些目标。
-
-### 订单流数据来源核查（2026-10-25）
-
-- **先用可追溯的历史成交流。** [币安官方公共数据说明](https://github.com/binance/binance-public-data#futures)列出 USD-M 的 `trades`、`aggTrades` 与 K 线日/月归档，并提供校验文件。应逐币核实所需日期、缺口、字段和校验和，不能由文档存在推断 BTC/ETH/BNB 全年无缺失；归档可能修订，实验需固定版本。此次只核查文档，未下载或验证具体归档覆盖。
-- **主动方向不能读反。** 官方成交字段 `isBuyerMaker`（聚合流中为 `m`）为真表示买方被动挂单，因此主动方是卖方；为假才是主动买入。`aggTrades` 是聚合成交，不是一条消息对应一张原始委托，不能把消息数直接当作下单次数。可先构建有符号成交额、主动买卖不平衡及成交强度，但成交流不包含未成交挂单和撤单全貌。[字段依据](https://github.com/binance/binance-public-data#aggtrades-1)
-- **盘口需要快照与连续增量共同维护。** [官方本地订单簿流程](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/websocket-market-streams/How-to-manage-a-local-order-book-correctly)要求先缓存深度事件、取得 REST 快照、按更新序号衔接，并检查新事件 `pu` 是否等于前一事件 `u`；断链应重新初始化。价位数量是绝对数量，零数量删除价位。应保存交易所时间、接收时间与断流区间；不能把断流当成盘口静止。
-- **成交流不等于完整 L2/L3 历史。** 从上述字段与快照流程可知，仅靠 `aggTrades` 不能重建历史价差、多档深度或排队位置；价格档位增量也不等于逐订单消息，不能精确区分所有撤单、新单和队列变化。官方成交归档说明不能作为“免费完整历史 L2 已取得”的证据。盘口实验需另行核实历史深度产品的粒度、覆盖与可重建性，或从采集日起积累快照和增量；在此之前先做成交流增强实验。
-
-## 验证
-
-```powershell
-.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v
-```
-
-57 项测试覆盖因果特征、数据完整性、下一根开盘收益对齐、进出场成本、持仓与回撤、CUDA 批量评分、未来数据隔离、止损状态、每日收益聚合、因子筛选、合约多空资金费、保证金保护、正则化参数校验、夏普与往返统计、NautilusTrader 独立成交台账核对、两种市场看板，以及 DuckDB 事务/持久化、订单流因果窗口、训练隔离和 CUDA 共享递归梯度。新增覆盖训练工作台与订单流报告、任务命令白名单、日期校验、任务互斥、停止请求、启动失败释放锁和异常进程恢复。无 CUDA 环境会跳过 GPU 测试，训练入口仍拒绝 CPU 回退；未安装可选依赖时跳过相应集成测试。
-
-## 常见问题
-
-- **CUDA 不可用**：先运行安装章节的 CUDA 检查，确认使用 `.venv` 中的 Python 和 CUDA 版 PyTorch；训练不会自动切换 CPU。
-- **输出目录已存在**：换一个新目录名。程序拒绝覆盖历史实验，便于追溯失败尝试。
-- **下载不完整或费率缺失**：修复网络后下载到新目录；不要用零费率或填补 K 线绕过校验。只有 `manifest.json` 标记完整的合约数据可训练。
-- **NautilusTrader 导入错误**：安装 `requirements-execution.txt` 中的 1.231.0；不要直接照搬 2.x latest 文档的 API。
-- **看板仍显示旧实验**：点击刷新；合约实验在侧栏的“U 本位合约”页面。仅完整报告会显示。
-- **有正收益候选却选空仓**：正式选择由 2024–2025 年验证评分决定，探索期盈利不会覆盖验证规则。
-- **资金费与执行收益存在近似**：费用假设、历史标记价缺失处理、合约舍入、合成成交事件和保证金模型限制见合约章节。所有历史结果不代表已完成在线验证。
-
-`.env`、虚拟环境、运行日志和缓存由 Git 忽略；公开行情、锁定参数、失败实验和结果报告保留。不要把账户密钥写入配置或研究文件。
-
-## 仓库结构
-
-```text
-AlphaGPT-Binance/
-├── data_pipeline/       币安公开行情下载
-├── model_core/          因子、CUDA 拟合、数据校验与回测
-├── dashboard/           Streamlit 研究看板
-├── execution/           NautilusTrader 执行、资金费结算与目标导出
-├── tests/               数据、资金计算与 GPU 回归测试
-├── data/binance/        首轮研究的公开行情快照
-├── data/binance_extended/ 2021 年起的完整研究快照
-├── data/binance_usdm/   U 本位成交价、标记价、资金费和合约规则
-├── research/            可追溯的实验产物
-├── requirements.txt
-├── requirements-optional.txt  看板依赖
-├── requirements-execution.txt 固定版本 NautilusTrader
-└── LICENSE
-```
-
-旧链上交易、钱包、数据库、其他数据源和跨市场实验已移除。本项目基于 [imbue-bit/AlphaGPT](https://github.com/imbue-bit/AlphaGPT) 改造，保留原始 Apache-2.0 [许可证](LICENSE)。

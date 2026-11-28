@@ -1,8 +1,0 @@
-,total,locked,free,currency,account_id,account_type,base_currency,margins,reported,info
-2026-01-01 04:00:00+00:00,10000.00000000,0.00000000,10000.00000000,USDT,BINANCE-001,MARGIN,USDT,[],True,{}
-2026-01-01 04:00:00+00:00,9999.38522780,8.78246000,9990.60276780,USDT,BINANCE-001,MARGIN,USDT,"[{'type': 'MarginBalance', 'initial': '0.00000000', 'maintenance': '8.78246000', 'currency': 'USDT', 'instrument_id': 'BTCUSDT-PERP.BINANCE'}]",False,{}
-2026-01-01 08:00:00+00:00,9999.29762399,8.78246000,9990.51516399,USDT,BINANCE-001,MARGIN,USDT,"[{'type': 'MarginBalance', 'initial': '0.00000000', 'maintenance': '8.78246000', 'currency': 'USDT', 'instrument_id': 'BTCUSDT-PERP.BINANCE'}]",True,{}
-2026-01-01 08:00:00+00:00,9996.47539809,0.00000000,9996.47539809,USDT,BINANCE-001,MARGIN,USDT,[],False,{}
-2026-01-01 08:00:00.000000001+00:00,9995.86217219,8.76037000,9987.10180219,USDT,BINANCE-001,MARGIN,USDT,"[{'type': 'MarginBalance', 'initial': '0.00000000', 'maintenance': '8.76037000', 'currency': 'USDT', 'instrument_id': 'BTCUSDT-PERP.BINANCE'}]",False,{}
-2026-01-01 16:00:00+00:00,9995.87722673,8.76037000,9987.11685673,USDT,BINANCE-001,MARGIN,USDT,"[{'type': 'MarginBalance', 'initial': '0.00000000', 'maintenance': '8.76037000', 'currency': 'USDT', 'instrument_id': 'BTCUSDT-PERP.BINANCE'}]",True,{}
-2026-01-01 16:00:00+00:00,9991.43031913,0.00000000,9991.43031913,USDT,BINANCE-001,MARGIN,USDT,[],False,{}

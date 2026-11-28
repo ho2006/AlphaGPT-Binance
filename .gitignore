@@ -1,21 +1,51 @@
+# Python & virtual environments
 __pycache__/
 *.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
 .venv/
-.runtime/
 venv/
-.cuda-check/
+
+# Test, lint & typecheck caches
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .coverage
 htmlcov/
+
+# Local market data caches & Parquet warehouse (anchored to repo root)
+/data/
+*.parquet
+
+# Local runtime state, SQLite audit ledgers & logs
+/.runtime/
+/state/
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.db-shm
+*.db-wal
+*.log
+*.tmp
+
+# Experiment & backtest artifacts (anchored to repo root)
+/artifacts/
+/outputs/
+/runs/
+/research_runs/
+
+# Environment secrets
 .env
 .env.*
 !.env.example
+
+# Editor & OS metadata
 .vscode/
 .idea/
-*.log
-*.tmp
 .DS_Store
 Thumbs.db
-*.duckdb
-*.duckdb.wal
-*.duckdb.tmp/
