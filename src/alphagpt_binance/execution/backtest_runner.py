@@ -26,6 +26,7 @@ from alphagpt_binance.data.store import (
 from alphagpt_binance.data.universe import UniverseConfig, UniverseResult, build_dynamic_universe
 from alphagpt_binance.execution.backtest_broker import BacktestBroker, BacktestBrokerConfig
 from alphagpt_binance.execution.broker import (
+    AccountSnapshot,
     BarMarketState,
     CostModelConfig,
     ExecutionError,
@@ -491,11 +492,7 @@ def _compute_backtest_metrics(
     initial_equity: float,
     rebalance_count: int,
     total_fills: int,
-    total_fees: float,
-    total_slippage_cost: float,
-    total_funding_pnl: float,
-    total_realized_pnl: float,
-    liquidation_count: int,
+    final_snap: AccountSnapshot,
     kill_switch_triggered: bool,
 ) -> BacktestMetrics:
     bars_ms = equity_curve["decision_bar_ms"].to_numpy(dtype=np.int64, copy=False)
@@ -540,8 +537,10 @@ def _compute_backtest_metrics(
     else:
         ann_vol = 0.0
 
-    # Daily Sharpe from UTC end-of-day closing equities
-    day_buckets = bars_ms // DAY_MS
+    # Daily Sharpe from UTC end-of-day closing equities.
+    # Because `decision_bar_ms` is the bar close (`open_time_ms + HOUR_MS`),
+    # `00:00Z` closes the final hour (`23:00Z..24:00Z`) of the prior UTC day.
+    day_buckets = (bars_ms - 1) // DAY_MS
     daily_close_equities: list[float] = []
     for idx in range(equities.size):
         if idx == equities.size - 1 or day_buckets[idx] != day_buckets[idx + 1]:
@@ -579,16 +578,16 @@ def _compute_backtest_metrics(
         calmar=calmar,
         max_drawdown=max_drawdown,
         annualized_volatility=ann_vol,
-        liquidation_count=liquidation_count,
+        liquidation_count=final_snap.liquidation_count,
         kill_switch_triggered=kill_switch_triggered,
         total_turnover=total_turnover,
         annualized_turnover=annualized_turnover,
         total_fills=total_fills,
-        total_fees=total_fees,
-        total_slippage_cost=total_slippage_cost,
-        total_funding_pnl=total_funding_pnl,
-        total_realized_pnl=total_realized_pnl,
-        total_costs=total_fees + total_slippage_cost,
+        total_fees=final_snap.cumulative_fees,
+        total_slippage_cost=final_snap.cumulative_slippage_cost,
+        total_funding_pnl=final_snap.cumulative_funding_pnl,
+        total_realized_pnl=final_snap.cumulative_realized_pnl,
+        total_costs=final_snap.cumulative_fees + final_snap.cumulative_slippage_cost,
         mean_gross_leverage=float(np.mean(gross_levs)) if gross_levs.size else 0.0,
         max_gross_leverage=float(np.max(gross_levs)) if gross_levs.size else 0.0,
         mean_abs_net_exposure=float(np.mean(np.abs(net_exps))) if net_exps.size else 0.0,
@@ -800,6 +799,7 @@ def run_backtest(
             )
             for sym in positions
         )
+        urgent_dd_half = snap_pre.drawdown >= risk.drawdown_half_threshold and last_dd_scale > 0.5
         urgent_kill = (
             snap_pre.drawdown >= risk.drawdown_kill_threshold or engine.kill_switch_triggered
         )
@@ -811,16 +811,21 @@ def run_backtest(
         bar_fill_count = 0
         rebalanced = False
 
-        if not snap_pre.liquidated and (is_cadence_bar or exited_held or urgent_kill):
-            cur_exposures: dict[str, float] = {}
-            for sym in panel.symbols:
-                pos = positions.get(sym)
-                cur_exposures[sym] = (
-                    (pos.notional / snap_pre.equity)
-                    if (pos is not None and snap_pre.equity > 0.0)
-                    else 0.0
-                )
+        cur_exposures: dict[str, float] = {}
+        for sym in panel.symbols:
+            pos = positions.get(sym)
+            cur_exposures[sym] = (
+                (pos.notional / snap_pre.equity)
+                if (pos is not None and snap_pre.equity > 0.0)
+                else 0.0
+            )
+        bar_factor_slices: Mapping[str, npt.NDArray[np.float64]] = {
+            fname: mat[t_idx] for fname, mat in factor_outputs.items()
+        }
 
+        if not snap_pre.liquidated and (
+            is_cadence_bar or exited_held or urgent_dd_half or urgent_kill
+        ):
             lagged_vol = compute_lagged_annual_volatility(
                 lagged_returns,
                 lookback_bars=risk.vol_lookback_bars,
@@ -831,9 +836,6 @@ def run_backtest(
                 macro_ref_series[: t_idx + 1],
                 risk.macro_offset,
             )
-            bar_factor_slices: Mapping[str, npt.NDArray[np.float64]] = {
-                fname: mat[t_idx] for fname, mat in factor_outputs.items()
-            }
 
             decision = engine.decide_bar(
                 decision_bar_ms=bar_ms,
@@ -849,11 +851,9 @@ def run_backtest(
             last_vol_scale = decision.vol_scale
             last_dd_scale = decision.drawdown_scale
 
-            # Execute only on contracts with available market state at this Decision Bar
+            # Execute strictly on contracts with fresh market state at this Decision Bar
             exec_targets = {
-                sym: exp
-                for sym, exp in decision.target_exposures.items()
-                if sym in market_states or sym in positions
+                sym: exp for sym, exp in decision.target_exposures.items() if sym in market_states
             }
             exec_force = tuple(
                 sym for sym in decision.force_flattened_symbols if sym in market_states
@@ -876,6 +876,19 @@ def run_backtest(
                 attribution_rows,
                 bar_utc=bar_utc,
                 attribution=decision.attribution,
+            )
+        else:
+            held_attr = engine.attribute_held_bar(
+                decision_bar_ms=bar_ms,
+                symbols=panel.symbols,
+                universe_mask=panel.universe_mask[t_idx],
+                factor_values=bar_factor_slices,
+                current_exposures=cur_exposures,
+            )
+            _append_attribution_rows(
+                attribution_rows,
+                bar_utc=bar_utc,
+                attribution=held_attr,
             )
 
         snap_post = broker.get_account_snapshot()
@@ -918,11 +931,7 @@ def run_backtest(
         initial_equity=cfg.initial_equity,
         rebalance_count=rebalance_count,
         total_fills=len(broker.fills),
-        total_fees=final_snap.cumulative_fees,
-        total_slippage_cost=final_snap.cumulative_slippage_cost,
-        total_funding_pnl=final_snap.cumulative_funding_pnl,
-        total_realized_pnl=final_snap.cumulative_realized_pnl,
-        liquidation_count=final_snap.liquidation_count,
+        final_snap=final_snap,
         kill_switch_triggered=engine.kill_switch_triggered,
     )
 

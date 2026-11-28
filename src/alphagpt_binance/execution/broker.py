@@ -11,6 +11,7 @@ from typing import Literal, Protocol, runtime_checkable
 from alphagpt_binance.data.models import ContractSpec, MarginBracket
 
 OrderSide = Literal["BUY", "SELL"]
+FillReason = Literal["rebalance", "force_flatten", "kill_switch", "liquidation"]
 
 
 class ExecutionError(RuntimeError):
@@ -156,7 +157,7 @@ class FillRecord:
     slippage_cost: float
     realized_pnl: float
     reduce_only: bool
-    reason: str
+    reason: FillReason
 
 
 @dataclass(frozen=True, slots=True)
@@ -305,7 +306,7 @@ class Broker(Protocol):
         target_exposures: Mapping[str, float],
         *,
         force_flatten_symbols: Collection[str] = (),
-        reason: str = "rebalance",
+        reason: FillReason = "rebalance",
     ) -> RebalanceResult:
         """Translate target equity-fraction exposures into fills and update account state."""
         ...

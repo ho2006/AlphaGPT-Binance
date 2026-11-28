@@ -527,25 +527,26 @@ class FactorPortfolioEngine:
         # Step 6: Build exact final per-Factor exposure attribution (carrying suppressed legs).
         final_factor_exp = raw_factor_exp.copy()
         final_macro_exp = raw_macro_exp.copy()
+        abs_weights = np.abs(weights)
+        abs_weight_total = float(np.sum(abs_weights))
 
         for idx, sym in enumerate(norm_symbols):
             if sym in suppressed_set:
                 target_val = float(final_target[idx])
                 carried_factors = self._carried_factor_exposures.get(sym)
                 carried_macro = self._carried_macro_exposures.get(sym, 0.0)
-                if carried_factors is not None:
-                    prev_total = sum(carried_factors.values()) + carried_macro
-                    if abs(prev_total) > EPS:
-                        ratio = target_val / prev_total
-                        for k, fname in enumerate(factor_names):
-                            final_factor_exp[k, idx] = carried_factors.get(fname, 0.0) * ratio
-                        final_macro_exp[idx] = carried_macro * ratio
-                    elif abs(target_val) <= EPS:
-                        final_factor_exp[:, idx] = 0.0
-                        final_macro_exp[idx] = 0.0
-                elif abs(target_val) <= EPS:
+                if abs(target_val) <= EPS:
                     final_factor_exp[:, idx] = 0.0
                     final_macro_exp[idx] = 0.0
+                elif (
+                    carried_factors is not None
+                    and abs(sum(carried_factors.values()) + carried_macro) > EPS
+                ):
+                    prev_total = sum(carried_factors.values()) + carried_macro
+                    ratio = target_val / prev_total
+                    for k, fname in enumerate(factor_names):
+                        final_factor_exp[k, idx] = carried_factors.get(fname, 0.0) * ratio
+                    final_macro_exp[idx] = carried_macro * ratio
                 else:
                     raw_total = float(np.sum(raw_factor_exp[:, idx])) + float(raw_macro_exp[idx])
                     if abs(raw_total) > EPS:
@@ -553,14 +554,16 @@ class FactorPortfolioEngine:
                         final_factor_exp[:, idx] = raw_factor_exp[:, idx] * ratio
                         final_macro_exp[idx] = raw_macro_exp[idx] * ratio
                     else:
-                        final_factor_exp[:, idx] = 0.0
-                        final_macro_exp[idx] = target_val
+                        final_factor_exp[:, idx] = target_val * (abs_weights / abs_weight_total)
+                        final_macro_exp[idx] = 0.0
 
             # Persist carried attribution for future No-Trade Band continuity.
             self._carried_factor_exposures[sym] = {
                 fname: float(final_factor_exp[k, idx]) for k, fname in enumerate(factor_names)
             }
             self._carried_macro_exposures[sym] = float(final_macro_exp[idx])
+
+        macro_offset_applied = float(np.sum(final_macro_exp))
 
         force_flattened = tuple(
             sym
@@ -615,4 +618,102 @@ class FactorPortfolioEngine:
             drawdown_scale=drawdown_scale,
             kill_switch_triggered=self._kill_switch_triggered,
             attribution=attribution,
+        )
+
+    def attribute_held_bar(
+        self,
+        *,
+        decision_bar_ms: int,
+        symbols: Sequence[str],
+        universe_mask: Mapping[str, bool] | npt.NDArray[np.bool_],
+        factor_values: Mapping[str, Mapping[str, float] | npt.NDArray[np.float64]],
+        current_exposures: Mapping[str, float] | npt.NDArray[np.float64],
+    ) -> BarAttribution:
+        """Record causal score and carried exposure attribution on a non-rebalance Decision Bar."""
+        norm_symbols = tuple(sym.strip().upper() for sym in symbols)
+        if not norm_symbols or len(set(norm_symbols)) != len(norm_symbols):
+            raise PortfolioError("symbols must be a non-empty sequence of unique contract names")
+
+        factor_names = self._config.factor_names
+        n_syms = len(norm_symbols)
+        n_factors = len(factor_names)
+
+        mask_arr = _extract_symbol_bool_vector(norm_symbols, universe_mask)
+        cur_arr = _extract_symbol_float_vector(
+            norm_symbols, current_exposures, default=0.0, label="current_exposures"
+        )
+        weights = np.array([fw.weight for fw in self._config.factors], dtype=np.float64)
+        abs_weights = np.abs(weights)
+        abs_weight_total = float(np.sum(abs_weights))
+
+        z_matrix = np.full((n_factors, n_syms), np.nan, dtype=np.float64)
+        for k, fname in enumerate(factor_names):
+            if fname not in factor_values:
+                raise PortfolioError(f"Missing Factor values for {fname!r}")
+            raw_vec = _extract_symbol_float_vector(
+                norm_symbols,
+                factor_values[fname],
+                default=math.nan,
+                label=f"factor_values[{fname!r}]",
+            )
+            z_matrix[k] = self._normalize_factor_cross_section(raw_vec, mask_arr)
+
+        score_contrib_matrix = np.zeros((n_factors, n_syms), dtype=np.float64)
+        composite_scores = np.full(n_syms, np.nan, dtype=np.float64)
+        for i in range(n_syms):
+            if not bool(mask_arr[i]):
+                continue
+            valid_k = np.isfinite(z_matrix[:, i])
+            if not bool(np.any(valid_k)):
+                continue
+            w_sum = float(np.sum(np.abs(weights[valid_k])))
+            if w_sum <= EPS:
+                continue
+            contribs = (weights[valid_k] / w_sum) * z_matrix[valid_k, i]
+            score_contrib_matrix[valid_k, i] = contribs
+            composite_scores[i] = float(np.sum(contribs))
+
+        held_factor_exp = np.zeros((n_factors, n_syms), dtype=np.float64)
+        held_macro_exp = np.zeros(n_syms, dtype=np.float64)
+        for idx, sym in enumerate(norm_symbols):
+            cur_val = float(cur_arr[idx])
+            if abs(cur_val) <= EPS:
+                continue
+            carried_factors = self._carried_factor_exposures.get(sym)
+            carried_macro = self._carried_macro_exposures.get(sym, 0.0)
+            if (
+                carried_factors is not None
+                and abs(sum(carried_factors.values()) + carried_macro) > EPS
+            ):
+                prev_total = sum(carried_factors.values()) + carried_macro
+                ratio = cur_val / prev_total
+                for k, fname in enumerate(factor_names):
+                    held_factor_exp[k, idx] = carried_factors.get(fname, 0.0) * ratio
+                held_macro_exp[idx] = carried_macro * ratio
+            else:
+                held_factor_exp[:, idx] = cur_val * (abs_weights / abs_weight_total)
+                held_macro_exp[idx] = 0.0
+
+        cur_map = {sym: float(cur_arr[i]) for i, sym in enumerate(norm_symbols)}
+        composite_map = {sym: float(composite_scores[i]) for i, sym in enumerate(norm_symbols)}
+        macro_map = {sym: float(held_macro_exp[i]) for i, sym in enumerate(norm_symbols)}
+        score_contrib_map = {
+            fname: {sym: float(score_contrib_matrix[k, i]) for i, sym in enumerate(norm_symbols)}
+            for k, fname in enumerate(factor_names)
+        }
+        exposure_contrib_map = {
+            fname: {sym: float(held_factor_exp[k, i]) for i, sym in enumerate(norm_symbols)}
+            for k, fname in enumerate(factor_names)
+        }
+
+        return BarAttribution(
+            decision_bar_ms=decision_bar_ms,
+            symbols=norm_symbols,
+            factor_names=factor_names,
+            composite_scores=_freeze_mapping(composite_map),
+            raw_target_exposures=_freeze_mapping(cur_map),
+            target_exposures=_freeze_mapping(cur_map),
+            factor_score_contributions=_freeze_nested_mapping(score_contrib_map),
+            factor_exposure_contributions=_freeze_nested_mapping(exposure_contrib_map),
+            macro_offset_exposures=_freeze_mapping(macro_map),
         )

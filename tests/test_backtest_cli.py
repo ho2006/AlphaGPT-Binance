@@ -1,4 +1,4 @@
-"""End-to-end tests for BacktestRunner and the `backtest` CLI against Parquet fixtures."""
+"""End-to-end tests for `run_backtest` and the `backtest` CLI against Parquet fixtures."""
 
 from __future__ import annotations
 
@@ -214,9 +214,19 @@ def test_run_backtest_end_to_end_produces_metrics_equity_curve_and_exact_attribu
     assert len(result.funding_events) > 0
     assert len(result.equity_curve) == 120
 
-    # Verify per-bar attribution frame reconstructs composite scores and target exposures.
+    # Verify per-bar attribution frame covers EVERY Decision Bar (including non-cadence bars)
+    # and reconstructs composite scores and target exposures.
     attr = result.attribution_frame
     assert not attr.empty
+    # Warmup bars where all factors are NaN and positions are flat have no active rows;
+    # once active, every Decision Bar (cadence and intermediate) must appear in attribution_frame.
+    attr_bars = set(int(x) for x in attr["decision_bar_ms"].unique())
+    eq_bars = [int(x) for x in result.equity_curve["decision_bar_ms"]]
+    non_cadence_active_bars = [
+        b for b in eq_bars[30:] if ((b // HOUR_MS) % portfolio_cfg.rebalance_cadence_hours) != 0
+    ]
+    assert non_cadence_active_bars
+    assert set(non_cadence_active_bars).issubset(attr_bars)
     grouped = attr.groupby(["decision_bar_ms", "symbol"], sort=False).agg(
         score_sum=("score_contribution", "sum"),
         exp_sum=("exposure_contribution", "sum"),

@@ -236,7 +236,7 @@ def test_macro_offset_is_independently_ablatable_and_bounded() -> None:
         assert reconstructed == pytest.approx(offset_decision.target_exposures[sym], abs=1e-12)
 
 
-def test_lagged_volatility_targeting_scales_gross_exposure_within_bounds() -> None:
+def test_lagged_volatility_targeting_scales_gross_leverage_within_bounds() -> None:
     symbols = tuple(f"SYM{i}USDT" for i in range(10))
     universe_mask = {sym: True for sym in symbols}
     scores = {sym: float(i - 4.5) for i, sym in enumerate(symbols)}
@@ -356,6 +356,32 @@ def test_no_trade_band_suppresses_small_deltas_but_never_blocks_force_flatten_or
     )
     assert d4.max_single_exposure <= 0.20 + 1e-12
     assert d4.gross_leverage <= 0.80 + 1e-12
+
+    # Bar 5: No-Trade Band carry after flat prior bar with external residual exposure on zero scores
+    # must preserve exact attribution sum and keep macro_offset_exposures == 0 when disabled.
+    flat_engine = FactorPortfolioEngine(cfg)
+    flat_engine.decide_bar(
+        decision_bar_ms=HOUR_MS,
+        symbols=symbols,
+        universe_mask={sym: True for sym in symbols},
+        factor_values={"f1": {sym: 0.0 for sym in symbols}},
+        current_exposures={sym: 0.0 for sym in symbols},
+        drawdown=0.0,
+    )
+    d5 = flat_engine.decide_bar(
+        decision_bar_ms=2 * HOUR_MS,
+        symbols=symbols,
+        universe_mask={sym: True for sym in symbols},
+        factor_values={"f1": {sym: 0.0 for sym in symbols}},
+        current_exposures={"AUSDT": 0.01, "BUSDT": 0.0, "CUSDT": -0.01, "DUSDT": 0.0},
+        drawdown=0.0,
+    )
+    assert d5.macro_offset_applied == 0.0
+    for sym in symbols:
+        assert d5.attribution.macro_offset_exposures[sym] == 0.0
+        assert d5.attribution.factor_exposure_contributions["f1"][sym] == pytest.approx(
+            d5.target_exposures[sym], abs=1e-12
+        )
 
 
 def test_drawdown_brake_halves_at_15pct_and_latches_kill_switch_at_25pct() -> None:

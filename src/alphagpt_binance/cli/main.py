@@ -9,7 +9,7 @@ import re
 import sys
 from collections.abc import Sequence
 from contextlib import redirect_stderr, redirect_stdout
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import TextIO
@@ -39,9 +39,7 @@ from alphagpt_binance.factors import FactorError, get_seed_factor
 from alphagpt_binance.portfolio import (
     FactorPortfolioConfig,
     FactorWeight,
-    MacroOffsetConfig,
     PortfolioError,
-    RiskEnvelopeConfig,
     load_portfolio_config,
 )
 from alphagpt_binance.research import research_dependencies_available
@@ -137,6 +135,66 @@ def _parse_symbols_arg(raw: str | None) -> tuple[str, ...] | None:
     if not parsed:
         raise ValueError("--symbols must contain at least one contract name")
     return parsed
+
+
+def _add_universe_config_args(
+    parser: argparse.ArgumentParser,
+    *,
+    frequency_flag: str,
+    frequency_dest: str,
+) -> None:
+    parser.add_argument(
+        frequency_flag,
+        dest=frequency_dest,
+        choices=("weekly", "monthly"),
+        default="weekly",
+        help="Dynamic Universe rebalance cadence at UTC 00:00 boundaries (default: weekly).",
+    )
+    parser.add_argument(
+        "--enter-rank",
+        type=int,
+        default=25,
+        help="Maximum rolling quote-volume rank required to enter the Universe (default: 25).",
+    )
+    parser.add_argument(
+        "--exit-rank",
+        type=int,
+        default=35,
+        help="Maximum rolling quote-volume rank retained before exiting (default: 35).",
+    )
+    parser.add_argument(
+        "--min-listing-days",
+        type=int,
+        default=30,
+        help="Minimum continuous listing age in days before eligibility (default: 30).",
+    )
+    parser.add_argument(
+        "--volume-lookback-days",
+        type=int,
+        default=30,
+        help="Rolling quote-volume ranking lookback window in days (default: 30).",
+    )
+    parser.add_argument(
+        "--delisting-lead-hours",
+        type=int,
+        default=24,
+        help="Advance hours before scheduled delisting to trigger forced flattening (default: 24).",
+    )
+
+
+def _universe_config_from_args(
+    args: argparse.Namespace,
+    *,
+    frequency_attr: str,
+) -> UniverseConfig:
+    return UniverseConfig(
+        frequency=getattr(args, frequency_attr),
+        enter_rank=int(args.enter_rank),
+        exit_rank=int(args.exit_rank),
+        min_listing_days=int(args.min_listing_days),
+        volume_lookback_days=int(args.volume_lookback_days),
+        delisting_lead_hours=int(args.delisting_lead_hours),
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -252,41 +310,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Inclusive UTC end date (YYYY-MM-DD, end-of-day) or ISO-8601 Decision Bar boundary.",
     )
-    data_universe_parser.add_argument(
-        "--frequency",
-        choices=("weekly", "monthly"),
-        default="weekly",
-        help="Rebalance cadence at UTC 00:00 boundaries (default: weekly).",
-    )
-    data_universe_parser.add_argument(
-        "--enter-rank",
-        type=int,
-        default=25,
-        help="Maximum rolling quote-volume rank required to enter the Universe (default: 25).",
-    )
-    data_universe_parser.add_argument(
-        "--exit-rank",
-        type=int,
-        default=35,
-        help="Maximum rolling quote-volume rank retained before exiting (default: 35).",
-    )
-    data_universe_parser.add_argument(
-        "--min-listing-days",
-        type=int,
-        default=30,
-        help="Minimum continuous listing age in days before eligibility (default: 30).",
-    )
-    data_universe_parser.add_argument(
-        "--volume-lookback-days",
-        type=int,
-        default=30,
-        help="Rolling quote-volume ranking lookback window in days (default: 30).",
-    )
-    data_universe_parser.add_argument(
-        "--delisting-lead-hours",
-        type=int,
-        default=24,
-        help="Advance hours before scheduled delisting to trigger forced flattening (default: 24).",
+    _add_universe_config_args(
+        data_universe_parser,
+        frequency_flag="--frequency",
+        frequency_dest="frequency",
     )
     data_universe_parser.add_argument(
         "--export-dir",
@@ -392,41 +419,10 @@ def build_parser() -> argparse.ArgumentParser:
             "Replay directly on all contracts in the Parquet store without dynamic Universe warmup."
         ),
     )
-    backtest_parser.add_argument(
-        "--universe-frequency",
-        choices=("weekly", "monthly"),
-        default="weekly",
-        help="Dynamic Universe rebalance cadence (default: weekly).",
-    )
-    backtest_parser.add_argument(
-        "--enter-rank",
-        type=int,
-        default=25,
-        help="Dynamic Universe entry rank limit (default: 25).",
-    )
-    backtest_parser.add_argument(
-        "--exit-rank",
-        type=int,
-        default=35,
-        help="Dynamic Universe exit rank limit (default: 35).",
-    )
-    backtest_parser.add_argument(
-        "--min-listing-days",
-        type=int,
-        default=30,
-        help="Dynamic Universe minimum listing age in days (default: 30).",
-    )
-    backtest_parser.add_argument(
-        "--volume-lookback-days",
-        type=int,
-        default=30,
-        help="Dynamic Universe quote-volume ranking lookback in days (default: 30).",
-    )
-    backtest_parser.add_argument(
-        "--delisting-lead-hours",
-        type=int,
-        default=24,
-        help="Dynamic Universe pre-delisting forced-flatten lead in hours (default: 24).",
+    _add_universe_config_args(
+        backtest_parser,
+        frequency_flag="--universe-frequency",
+        frequency_dest="universe_frequency",
     )
     backtest_parser.add_argument(
         "--output-dir",
@@ -550,14 +546,7 @@ def _handle_data_universe(
             _parse_cli_utc_bound(str(args.start), is_end=False) if args.start is not None else None
         )
         end_utc = _parse_cli_utc_bound(str(args.end), is_end=True) if args.end is not None else None
-        config = UniverseConfig(
-            frequency=args.frequency,
-            enter_rank=int(args.enter_rank),
-            exit_rank=int(args.exit_rank),
-            min_listing_days=int(args.min_listing_days),
-            volume_lookback_days=int(args.volume_lookback_days),
-            delisting_lead_hours=int(args.delisting_lead_hours),
-        )
+        config = _universe_config_from_args(args, frequency_attr="frequency")
         store = ParquetMarketStore(Path(str(args.store)))
         result = build_dynamic_universe(store, config, start_utc=start_utc, end_utc=end_utc)
         exported_paths: dict[str, Path] | None = None
@@ -600,59 +589,38 @@ def _build_portfolio_config_from_cli(args: argparse.Namespace) -> FactorPortfoli
         raise ValueError("backtest requires either --portfolio-config or --seed-factors")
 
     risk = base_cfg.risk_envelope
-    macro = risk.macro_offset
-    if args.macro_offset is not None:
-        macro = MacroOffsetConfig(
-            enabled=bool(args.macro_offset),
-            max_net_exposure=macro.max_net_exposure,
-            lookback_bars=macro.lookback_bars,
-            reference_symbol=macro.reference_symbol,
-            scale_return=macro.scale_return,
-        )
-
+    macro = (
+        replace(risk.macro_offset, enabled=bool(args.macro_offset))
+        if args.macro_offset is not None
+        else risk.macro_offset
+    )
     max_gross = (
         float(args.max_gross_leverage)
         if args.max_gross_leverage is not None
         else risk.max_gross_leverage
     )
-    base_gross = min(risk.base_gross_leverage, max_gross)
-    max_single = (
-        float(args.max_single_exposure)
-        if args.max_single_exposure is not None
-        else risk.max_single_exposure
-    )
-    ntb = float(args.no_trade_band) if args.no_trade_band is not None else risk.no_trade_band
-    cadence = (
-        int(args.cadence_hours)
-        if args.cadence_hours is not None
-        else base_cfg.rebalance_cadence_hours
-    )
-
-    updated_risk = RiskEnvelopeConfig(
-        base_gross_leverage=base_gross,
+    updated_risk = replace(
+        risk,
+        base_gross_leverage=min(risk.base_gross_leverage, max_gross),
         max_gross_leverage=max_gross,
-        max_single_exposure=max_single,
-        max_net_exposure=risk.max_net_exposure,
-        no_trade_band=ntb,
-        target_annual_volatility=risk.target_annual_volatility,
-        vol_lookback_bars=risk.vol_lookback_bars,
-        vol_min_observations=risk.vol_min_observations,
-        vol_scale_min=risk.vol_scale_min,
-        vol_scale_max=risk.vol_scale_max,
-        annualization_hours=risk.annualization_hours,
-        drawdown_half_threshold=risk.drawdown_half_threshold,
-        drawdown_kill_threshold=risk.drawdown_kill_threshold,
-        min_active_contracts=risk.min_active_contracts,
-        score_normalization=risk.score_normalization,
-        score_clip=risk.score_clip,
+        max_single_exposure=(
+            float(args.max_single_exposure)
+            if args.max_single_exposure is not None
+            else risk.max_single_exposure
+        ),
+        no_trade_band=(
+            float(args.no_trade_band) if args.no_trade_band is not None else risk.no_trade_band
+        ),
         macro_offset=macro,
     )
-    return FactorPortfolioConfig(
-        name=base_cfg.name,
-        factors=base_cfg.factors,
+    return replace(
+        base_cfg,
         risk_envelope=updated_risk,
-        rebalance_cadence_hours=cadence,
-        description=base_cfg.description,
+        rebalance_cadence_hours=(
+            int(args.cadence_hours)
+            if args.cadence_hours is not None
+            else base_cfg.rebalance_cadence_hours
+        ),
     )
 
 
@@ -668,14 +636,7 @@ def _handle_backtest(
             _parse_cli_utc_bound(str(args.start), is_end=False) if args.start is not None else None
         )
         end_utc = _parse_cli_utc_bound(str(args.end), is_end=True) if args.end is not None else None
-        universe_cfg = UniverseConfig(
-            frequency=args.universe_frequency,
-            enter_rank=int(args.enter_rank),
-            exit_rank=int(args.exit_rank),
-            min_listing_days=int(args.min_listing_days),
-            volume_lookback_days=int(args.volume_lookback_days),
-            delisting_lead_hours=int(args.delisting_lead_hours),
-        )
+        universe_cfg = _universe_config_from_args(args, frequency_attr="universe_frequency")
         cost_model = CostModelConfig(
             taker_fee_rate=float(args.taker_fee_bps) * 1e-4,
             base_slippage_bps=float(args.base_slippage_bps),
@@ -702,7 +663,7 @@ def _handle_backtest(
         PortfolioError,
         ValueError,
     ) as exc:
-        err.write(f"Backtest failed: {exc}\n")
+        err.write(f"BacktestBroker historical replay failed: {exc}\n")
         return 1
 
     if args.as_json:

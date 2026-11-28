@@ -13,6 +13,7 @@ from alphagpt_binance.execution import (
     BarMarketState,
     Broker,
     CostModelConfig,
+    ExecutionError,
     FundingSettlementInput,
     compute_dynamic_slippage_frac,
     compute_maintenance_margin,
@@ -519,3 +520,20 @@ def test_integrated_portfolio_engine_and_backtest_broker_drawdown_brake_and_no_t
     assert broker.get_positions() == {}
     assert broker.reconcile().in_sync is True
     assert math.isfinite(broker.get_account_snapshot().equity)
+
+
+def test_backtest_broker_rejects_stale_market_state_instead_of_filling_at_old_price() -> None:
+    broker = BacktestBroker(
+        specs={"BTCUSDT": _spec("BTCUSDT"), "ETHUSDT": _spec("ETHUSDT")},
+        config=BacktestBrokerConfig(initial_equity=10_000.0, cost_model=_zero_cost_config()),
+    )
+    broker.advance_bar(
+        HOUR_MS,
+        {"BTCUSDT": _bar(HOUR_MS, 100.0), "ETHUSDT": _bar(HOUR_MS, 50.0)},
+    )
+    broker.execute_target_exposures(HOUR_MS, {"BTCUSDT": 0.5, "ETHUSDT": -0.5})
+
+    # Bar 2: ETHUSDT is missing/halted (only BTCUSDT receives a fresh BarMarketState).
+    broker.advance_bar(2 * HOUR_MS, {"BTCUSDT": _bar(2 * HOUR_MS, 105.0)})
+    with pytest.raises(ExecutionError, match="fresh BarMarketState"):
+        broker.execute_target_exposures(2 * HOUR_MS, {"ETHUSDT": 0.0})

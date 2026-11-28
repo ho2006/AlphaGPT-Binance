@@ -13,6 +13,7 @@ from alphagpt_binance.execution.broker import (
     BarMarketState,
     CostModelConfig,
     ExecutionError,
+    FillReason,
     FillRecord,
     FundingEvent,
     FundingSettlementInput,
@@ -383,6 +384,23 @@ class BacktestBroker:
 
         return tuple(events)
 
+    def _execution_price(
+        self,
+        state: BarMarketState,
+        order_notional: float,
+        *,
+        is_buy: bool,
+    ) -> float:
+        slip_frac = compute_dynamic_slippage_frac(
+            order_notional,
+            bar_high=state.high,
+            bar_low=state.low,
+            bar_close=state.close,
+            bar_quote_volume=state.quote_volume,
+            cost_model=self._config.cost_model,
+        )
+        return state.close * (1.0 + slip_frac) if is_buy else state.close * (1.0 - slip_frac)
+
     def _apply_fill(
         self,
         *,
@@ -392,7 +410,7 @@ class BacktestBroker:
         reference_price: float,
         execution_price: float,
         reduce_only: bool,
-        reason: str,
+        reason: FillReason,
     ) -> FillRecord:
         qty = abs(signed_qty)
         side: OrderSide = "BUY" if signed_qty > 0.0 else "SELL"
@@ -457,7 +475,7 @@ class BacktestBroker:
         target_exposures: Mapping[str, float],
         *,
         force_flatten_symbols: Collection[str] = (),
-        reason: str = "rebalance",
+        reason: FillReason = "rebalance",
     ) -> RebalanceResult:
         """Translate target equity-fraction exposures into rounded, slippage-adjusted fills."""
         self._decision_bar_ms = int(decision_bar_ms)
@@ -496,31 +514,25 @@ class BacktestBroker:
             pos = self._positions.get(sym)
             cur_qty = pos.quantity if pos is not None else 0.0
 
-            if state is None:
+            if state is None or state.decision_bar_ms != self._decision_bar_ms:
                 if abs(cur_qty) <= _QTY_EPS and abs(target_exp) <= _QTY_EPS:
                     continue
-                raise ExecutionError(f"Missing BarMarketState for {sym!r} at {decision_bar_ms}")
+                raise ExecutionError(
+                    f"Missing fresh BarMarketState for {sym!r} at {decision_bar_ms}"
+                )
 
             ref_price = state.close
-            sym_reason = "force_flatten" if sym in force_set else reason
+            sym_reason: FillReason = "force_flatten" if sym in force_set else reason
 
             # Case 1: Full close / flatten (exempt from minNotional via reduceOnly).
             if abs(target_exp) <= _QTY_EPS:
                 if abs(cur_qty) <= _QTY_EPS:
                     continue
                 close_signed = -cur_qty
-                slip_frac = compute_dynamic_slippage_frac(
+                exec_price = self._execution_price(
+                    state,
                     abs(close_signed) * ref_price,
-                    bar_high=state.high,
-                    bar_low=state.low,
-                    bar_close=state.close,
-                    bar_quote_volume=state.quote_volume,
-                    cost_model=self._config.cost_model,
-                )
-                exec_price = (
-                    ref_price * (1.0 + slip_frac)
-                    if close_signed > 0.0
-                    else ref_price * (1.0 - slip_frac)
+                    is_buy=close_signed > 0.0,
                 )
                 fills.append(
                     self._apply_fill(
@@ -550,18 +562,10 @@ class BacktestBroker:
                     skipped_min_notional.append(sym)
 
                 total_order_qty = abs(cur_qty) + (open_qty if open_valid else 0.0)
-                slip_frac = compute_dynamic_slippage_frac(
+                exec_price = self._execution_price(
+                    state,
                     total_order_qty * ref_price,
-                    bar_high=state.high,
-                    bar_low=state.low,
-                    bar_close=state.close,
-                    bar_quote_volume=state.quote_volume,
-                    cost_model=self._config.cost_model,
-                )
-                exec_price = (
-                    ref_price * (1.0 + slip_frac)
-                    if target_sign > 0.0
-                    else ref_price * (1.0 - slip_frac)
+                    is_buy=target_sign > 0.0,
                 )
                 # Leg 1: reduceOnly closing leg
                 fills.append(
@@ -611,18 +615,10 @@ class BacktestBroker:
                 continue
 
             signed_order = order_qty if delta_signed > 0.0 else -order_qty
-            slip_frac = compute_dynamic_slippage_frac(
+            exec_price = self._execution_price(
+                state,
                 order_qty * ref_price,
-                bar_high=state.high,
-                bar_low=state.low,
-                bar_close=state.close,
-                bar_quote_volume=state.quote_volume,
-                cost_model=self._config.cost_model,
-            )
-            exec_price = (
-                ref_price * (1.0 + slip_frac)
-                if signed_order > 0.0
-                else ref_price * (1.0 - slip_frac)
+                is_buy=signed_order > 0.0,
             )
             fills.append(
                 self._apply_fill(
