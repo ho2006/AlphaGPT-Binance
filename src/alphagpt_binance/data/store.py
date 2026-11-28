@@ -17,7 +17,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from alphagpt_binance.data.models import ContractSpec, MarginBracket
+from alphagpt_binance.data.models import HOUR_MS, ContractSpec, MarginBracket
 
 BARS_1H_SCHEMA: pa.Schema = pa.schema(
     [
@@ -117,7 +117,8 @@ def year_month_from_ms(epoch_ms: int) -> str:
     return datetime.fromtimestamp(epoch_ms / 1000, tz=UTC).strftime("%Y-%m")
 
 
-def _write_temp_parquet(frame: pd.DataFrame, target_path: Path, schema: pa.Schema) -> Path:
+def write_temp_parquet(frame: pd.DataFrame, target_path: Path, schema: pa.Schema) -> Path:
+    """Write a DataFrame to a uniquely named sibling temp Parquet file."""
     target_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target_path.with_name(f"{target_path.name}.tmp.{uuid.uuid4().hex}")
     table = pa.Table.from_pandas(frame, schema=schema, preserve_index=False)
@@ -130,7 +131,8 @@ def _write_temp_parquet(frame: pd.DataFrame, target_path: Path, schema: pa.Schem
     return tmp_path
 
 
-def _write_temp_json(payload: dict[str, Any], target_path: Path) -> Path:
+def write_temp_json(payload: dict[str, Any], target_path: Path) -> Path:
+    """Write a JSON object to a uniquely named sibling temp file."""
     target_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target_path.with_name(f"{target_path.name}.tmp.{uuid.uuid4().hex}")
     try:
@@ -277,7 +279,7 @@ class StoreTransaction:
             ym = str(ym_obj)
             clean_df = part_df.drop(columns=["_ym"]).sort_values(time_col, kind="mergesort")
             target: Path = target_for_month(ym)
-            tmp = _write_temp_parquet(clean_df, target, schema)
+            tmp = write_temp_parquet(clean_df, target, schema)
             self._pending.append((tmp, target))
 
     def prepare_symbol_partitions(
@@ -332,17 +334,17 @@ class StoreTransaction:
         manifest_target = self._store.metadata_dir / "sync_manifest.json"
         self._pending.append(
             (
-                _write_temp_parquet(merged_contracts, contracts_target, CONTRACTS_SCHEMA),
+                write_temp_parquet(merged_contracts, contracts_target, CONTRACTS_SCHEMA),
                 contracts_target,
             )
         )
         self._pending.append(
             (
-                _write_temp_parquet(merged_brackets, brackets_target, MARGIN_BRACKETS_SCHEMA),
+                write_temp_parquet(merged_brackets, brackets_target, MARGIN_BRACKETS_SCHEMA),
                 brackets_target,
             )
         )
-        self._pending.append((_write_temp_json(manifest, manifest_target), manifest_target))
+        self._pending.append((write_temp_json(manifest, manifest_target), manifest_target))
 
     def commit(self) -> None:
         """Atomically promote all pending temporary files to their final paths."""
@@ -429,14 +431,40 @@ class ParquetMarketStore:
         *,
         schema: pa.Schema,
         sort_col: str,
+        columns: Sequence[str] | None = None,
+        min_year_month: str | None = None,
+        max_year_month: str | None = None,
     ) -> pd.DataFrame:
+        if columns is not None:
+            selected_names = list(dict.fromkeys([*columns, sort_col]))
+            missing = [name for name in selected_names if schema.get_field_index(name) == -1]
+            if missing:
+                raise ValueError(f"Unknown columns for {table_dir.name}: {missing}")
+            effective_schema = pa.schema([schema.field(name) for name in selected_names])
+        else:
+            selected_names = None
+            effective_schema = schema
+
         sym_dir = table_dir / f"symbol={symbol.upper()}"
         if not sym_dir.exists():
-            return _empty_frame(schema)
+            return _empty_frame(effective_schema)
         part_files = sorted(sym_dir.glob("year_month=*/part.parquet"))
+        if min_year_month is not None or max_year_month is not None:
+            filtered_files: list[Path] = []
+            for path in part_files:
+                ym = path.parent.name.removeprefix("year_month=")
+                if min_year_month is not None and ym < min_year_month:
+                    continue
+                if max_year_month is not None and ym > max_year_month:
+                    continue
+                filtered_files.append(path)
+            part_files = filtered_files
         if not part_files:
-            return _empty_frame(schema)
-        tables = [pq.read_table(path, schema=schema) for path in part_files]
+            return _empty_frame(effective_schema)
+        tables = [
+            pq.read_table(path, columns=selected_names, schema=effective_schema)
+            for path in part_files
+        ]
         frame = pa.concat_tables(tables).to_pandas()
         return frame.sort_values(sort_col, kind="mergesort").reset_index(drop=True)
 
@@ -446,18 +474,43 @@ class ParquetMarketStore:
         *,
         start_open_ms: int | None = None,
         end_decision_bar_ms: int | None = None,
+        columns: Sequence[str] | None = None,
     ) -> pd.DataFrame:
         """Read committed 1-hour bars for one contract, sorted ascending by `open_time_ms`."""
-        frame = self._read_symbol_partitions(
-            self.bars_dir, symbol, schema=BARS_1H_SCHEMA, sort_col="open_time_ms"
+        read_cols: list[str] | None = None
+        if columns is not None:
+            req = list(columns)
+            extra: list[str] = []
+            if start_open_ms is not None and "open_time_ms" not in req:
+                extra.append("open_time_ms")
+            if end_decision_bar_ms is not None and "decision_bar_ms" not in req:
+                extra.append("decision_bar_ms")
+            read_cols = [*req, *extra]
+
+        min_ym = year_month_from_ms(start_open_ms) if start_open_ms is not None else None
+        max_ym = (
+            year_month_from_ms(end_decision_bar_ms - HOUR_MS)
+            if end_decision_bar_ms is not None and end_decision_bar_ms >= HOUR_MS
+            else None
         )
-        if frame.empty:
-            return frame
-        if start_open_ms is not None:
-            frame = frame.loc[frame["open_time_ms"] >= start_open_ms]
-        if end_decision_bar_ms is not None:
-            frame = frame.loc[frame["decision_bar_ms"] <= end_decision_bar_ms]
-        return frame.reset_index(drop=True)
+        frame = self._read_symbol_partitions(
+            self.bars_dir,
+            symbol,
+            schema=BARS_1H_SCHEMA,
+            sort_col="open_time_ms",
+            columns=read_cols,
+            min_year_month=min_ym,
+            max_year_month=max_ym,
+        )
+        if not frame.empty:
+            if start_open_ms is not None:
+                frame = frame.loc[frame["open_time_ms"] >= start_open_ms]
+            if end_decision_bar_ms is not None:
+                frame = frame.loc[frame["decision_bar_ms"] <= end_decision_bar_ms]
+            frame = frame.reset_index(drop=True)
+        if columns is not None:
+            return frame.loc[:, list(columns)]
+        return frame
 
     def read_funding_rates(
         self,

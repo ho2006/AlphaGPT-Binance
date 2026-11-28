@@ -19,6 +19,9 @@ from alphagpt_binance.data import (
     DataEndpoints,
     DataError,
     DataSyncConfig,
+    ParquetMarketStore,
+    UniverseConfig,
+    build_dynamic_universe,
     sync_usdm_data,
 )
 from alphagpt_binance.data.models import (
@@ -76,18 +79,26 @@ class HealthStatus:
     commands: tuple[str, ...]
 
 
-def _parse_cli_utc_bound(raw: str, *, is_end: bool, now_utc: datetime) -> datetime | None:
+def _parse_cli_utc_bound(
+    raw: str,
+    *,
+    is_end: bool,
+    clamp_to_now_utc: datetime | None = None,
+) -> datetime | None:
     text = raw.strip()
     if _DATE_ONLY_RE.match(text):
         parsed_date = date.fromisoformat(text)
         start_of_day = datetime(parsed_date.year, parsed_date.month, parsed_date.day, tzinfo=UTC)
         if not is_end:
             return start_of_day
-        today_utc = now_utc.date()
-        if parsed_date > today_utc:
-            raise ValueError(f"End date {text} exceeds current UTC date {today_utc.isoformat()}")
-        if parsed_date == today_utc:
-            return None
+        if clamp_to_now_utc is not None:
+            today_utc = clamp_to_now_utc.date()
+            if parsed_date > today_utc:
+                raise ValueError(
+                    f"End date {text} exceeds current UTC date {today_utc.isoformat()}"
+                )
+            if parsed_date == today_utc:
+                return None
         return start_of_day + timedelta(days=1)
 
     normalized = text.replace("Z", "+00:00")
@@ -208,9 +219,71 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit the data sync summary as JSON.",
     )
 
-    data_subparsers.add_parser(
+    data_universe_parser = data_subparsers.add_parser(
         "universe",
-        help="Inspect the causal dynamic Universe schedule and turnover summary.",
+        help="Inspect and export the causal dynamic Universe schedule, turnover, and events.",
+    )
+    data_universe_parser.add_argument(
+        "--store",
+        default="data/usdm",
+        help="Root directory of the partitioned Parquet market store (default: data/usdm).",
+    )
+    data_universe_parser.add_argument(
+        "--start",
+        default=None,
+        help="Inclusive UTC start date (YYYY-MM-DD) or ISO-8601 Decision Bar boundary.",
+    )
+    data_universe_parser.add_argument(
+        "--end",
+        default=None,
+        help="Inclusive UTC end date (YYYY-MM-DD, end-of-day) or ISO-8601 Decision Bar boundary.",
+    )
+    data_universe_parser.add_argument(
+        "--frequency",
+        choices=("weekly", "monthly"),
+        default="weekly",
+        help="Rebalance cadence at UTC 00:00 boundaries (default: weekly).",
+    )
+    data_universe_parser.add_argument(
+        "--enter-rank",
+        type=int,
+        default=25,
+        help="Maximum rolling quote-volume rank required to enter the Universe (default: 25).",
+    )
+    data_universe_parser.add_argument(
+        "--exit-rank",
+        type=int,
+        default=35,
+        help="Maximum rolling quote-volume rank retained before exiting (default: 35).",
+    )
+    data_universe_parser.add_argument(
+        "--min-listing-days",
+        type=int,
+        default=30,
+        help="Minimum continuous listing age in days before eligibility (default: 30).",
+    )
+    data_universe_parser.add_argument(
+        "--volume-lookback-days",
+        type=int,
+        default=30,
+        help="Rolling quote-volume ranking lookback window in days (default: 30).",
+    )
+    data_universe_parser.add_argument(
+        "--delisting-lead-hours",
+        type=int,
+        default=24,
+        help="Advance hours before scheduled delisting to trigger forced flattening (default: 24).",
+    )
+    data_universe_parser.add_argument(
+        "--export-dir",
+        default=None,
+        help="Optional directory to export Universe Parquet masks, schedule, events, and summary.",
+    )
+    data_universe_parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit the Universe schedule, events, and summary as JSON.",
     )
 
     subparsers.add_parser(
@@ -278,12 +351,12 @@ def _handle_data_sync(
     now_utc = context.clock.now_utc()
     try:
         start_utc = (
-            _parse_cli_utc_bound(str(args.start), is_end=False, now_utc=now_utc)
+            _parse_cli_utc_bound(str(args.start), is_end=False, clamp_to_now_utc=now_utc)
             if args.start is not None
             else None
         )
         end_utc = (
-            _parse_cli_utc_bound(str(args.end), is_end=True, now_utc=now_utc)
+            _parse_cli_utc_bound(str(args.end), is_end=True, clamp_to_now_utc=now_utc)
             if args.end is not None
             else None
         )
@@ -318,6 +391,91 @@ def _handle_data_sync(
     return 0
 
 
+def _handle_data_universe(
+    args: argparse.Namespace,
+    *,
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    try:
+        start_utc = (
+            _parse_cli_utc_bound(str(args.start), is_end=False) if args.start is not None else None
+        )
+        end_utc = _parse_cli_utc_bound(str(args.end), is_end=True) if args.end is not None else None
+        config = UniverseConfig(
+            frequency=args.frequency,
+            enter_rank=int(args.enter_rank),
+            exit_rank=int(args.exit_rank),
+            min_listing_days=int(args.min_listing_days),
+            volume_lookback_days=int(args.volume_lookback_days),
+            delisting_lead_hours=int(args.delisting_lead_hours),
+        )
+        store = ParquetMarketStore(Path(str(args.store)))
+        result = build_dynamic_universe(store, config, start_utc=start_utc, end_utc=end_utc)
+        exported_paths: dict[str, Path] | None = None
+        if args.export_dir is not None:
+            exported_paths = result.export(Path(str(args.export_dir)))
+    except (DataError, OSError, ValueError) as exc:
+        err.write(f"Universe query failed: {exc}\n")
+        return 1
+
+    if args.as_json:
+        payload = result.to_report_dict()
+        if exported_paths is not None:
+            payload["exported_files"] = {k: str(v) for k, v in exported_paths.items()}
+        out.write(json.dumps(payload, indent=2) + "\n")
+        return 0
+
+    summary = result.summary
+    out.write(
+        f"Universe summary [{summary.start_utc} .. {summary.end_utc}] | "
+        f"frequency={summary.frequency} | hysteresis=enter<={summary.enter_rank}/"
+        f"exit>{summary.exit_rank} | min_listing={summary.min_listing_days}d | "
+        f"delisting_lead={summary.delisting_lead_hours}h\n"
+    )
+    out.write(
+        f"Decision Bars={summary.decision_bar_count} | rebalances={summary.rebalance_count} | "
+        f"members(min/mean/max)={summary.min_member_count}/"
+        f"{summary.mean_member_count:.1f}/{summary.max_member_count} | "
+        f"unique={summary.unique_member_count} | excluded={summary.excluded_contract_count}\n"
+    )
+    out.write(
+        f"Rotation turnover(mean/max)={summary.mean_rebalance_turnover:.2%}/"
+        f"{summary.max_rebalance_turnover:.2%} | entries={summary.total_entries} | "
+        f"exits={summary.total_exits} (rank={summary.rank_exit_count}, "
+        f"delisting={summary.delisting_exit_count}, halt={summary.halt_exit_count}) | "
+        f"force_flatten_events={summary.force_flatten_event_count}\n"
+    )
+    if summary.excluded_by_reason:
+        reasons = ", ".join(f"{k}={v}" for k, v in summary.excluded_by_reason.items())
+        out.write(f"Excluded contracts: {reasons}\n")
+
+    if result.snapshots:
+        out.write("Rebalance schedule:\n")
+        for snap in result.snapshots:
+            preview = ", ".join(snap.members[:8])
+            if len(snap.members) > 8:
+                preview = f"{preview}, ... (+{len(snap.members) - 8})"
+            out.write(
+                f"  {snap.decision_bar_utc} | n={len(snap.members)} | "
+                f"+{len(snap.entered)}/-{len(snap.exited)} | "
+                f"turnover={snap.turnover:.2%} | [{preview}]\n"
+            )
+
+    exit_events = [ev for ev in result.events if ev.action == "exit"]
+    if exit_events:
+        out.write("Exit & delisting events:\n")
+        for ev in exit_events:
+            out.write(
+                f"  {ev.decision_bar_utc} | {ev.symbol} | reason={ev.reason} | "
+                f"force_flatten={ev.force_flatten}\n"
+            )
+
+    if exported_paths is not None:
+        out.write(f"Exported Universe outputs to {args.export_dir}\n")
+    return 0
+
+
 def run_cli(
     argv: Sequence[str],
     *,
@@ -341,8 +499,7 @@ def run_cli(
         data_command: str = args.data_command
         if data_command == "sync":
             return _handle_data_sync(args, context=context, out=out, err=err)
-        err.write("Command 'data universe' is not yet implemented (tracked in #4).\n")
-        return 1
+        return _handle_data_universe(args, out=out, err=err)
 
     tracking = _UNIMPLEMENTED_COMMANDS[command]
     err.write(f"Command '{command}' is not yet implemented (tracked in {tracking}).\n")

@@ -90,7 +90,6 @@ def test_cli_help_succeeds_for_root_and_all_subcommands(argv: list[str]) -> None
 @pytest.mark.parametrize(
     ("argv", "expected_command"),
     [
-        (["data", "universe"], "data universe"),
         (["research"], "research"),
         (["backtest"], "backtest"),
         (["trade", "--mode", "dry-run"], "trade"),
