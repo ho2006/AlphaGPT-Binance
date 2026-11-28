@@ -144,6 +144,42 @@ def write_temp_json(payload: dict[str, Any], target_path: Path) -> Path:
     return tmp_path
 
 
+def commit_pending_files(pending: list[tuple[Path, Path]]) -> None:
+    """Atomically promote staged temporary files to their final target paths."""
+    for tmp_path, target_path in pending:
+        os.replace(tmp_path, target_path)
+    pending.clear()
+
+
+def rollback_pending_files(
+    pending: list[tuple[Path, Path]],
+    *,
+    prune_root: Path | None = None,
+) -> None:
+    """Delete staged temporary files and optionally prune empty directories below `prune_root`."""
+    candidate_dirs: set[Path] = set()
+    for tmp_path, _target in pending:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        candidate_dirs.add(tmp_path.parent)
+    pending.clear()
+
+    if prune_root is None:
+        return
+
+    root_resolved = prune_root.resolve()
+    for directory in sorted(candidate_dirs, key=lambda p: len(p.parts), reverse=True):
+        cur = directory
+        while cur.exists():
+            if cur.resolve() == root_resolved:
+                break
+            try:
+                cur.rmdir()
+            except OSError:
+                break
+            cur = cur.parent
+
+
 def _empty_frame(schema: pa.Schema) -> pd.DataFrame:
     return pa.Table.from_pylist([], schema=schema).to_pandas()
 
@@ -348,31 +384,12 @@ class StoreTransaction:
 
     def commit(self) -> None:
         """Atomically promote all pending temporary files to their final paths."""
-        for tmp_path, target_path in self._pending:
-            os.replace(tmp_path, target_path)
-        self._pending.clear()
+        commit_pending_files(self._pending)
         self._committed = True
 
     def rollback(self) -> None:
         """Delete all pending temporary files and prune any empty newly created directories."""
-        candidate_dirs: set[Path] = set()
-        for tmp_path, _target in self._pending:
-            if tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
-            candidate_dirs.add(tmp_path.parent)
-        self._pending.clear()
-
-        root_resolved = self._store.root_dir.resolve()
-        for directory in sorted(candidate_dirs, key=lambda p: len(p.parts), reverse=True):
-            cur = directory
-            while cur.exists():
-                if cur.resolve() == root_resolved:
-                    break
-                try:
-                    cur.rmdir()
-                except OSError:
-                    break
-                cur = cur.parent
+        rollback_pending_files(self._pending, prune_root=self._store.root_dir)
 
 
 class ParquetMarketStore:

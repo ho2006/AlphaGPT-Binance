@@ -298,10 +298,10 @@ def test_universe_config_rejects_invalid_parameters() -> None:
         UniverseConfig(frequency="daily")  # type: ignore[arg-type]
 
 
-def test_hysteresis_suppresses_borderline_rank_26_to_35_churn_and_tracks_turnover(
+def test_rank_persistence_band_suppresses_borderline_26_to_35_churn_and_tracks_turnover(
     tmp_path: Path,
 ) -> None:
-    """Verify enter<=25 / exit>35 hysteresis band, re-entry gate, and churn suppression."""
+    """Verify enter<=25 / exit>35 rank persistence band, re-entry gate, and churn suppression."""
     # 2024-01-01 (Monday) through 2024-05-06 (Monday): 126 days = 18 weeks.
     # Rebalance Mondays after 30d warmup:
     #   W5  = 2024-02-05 (day 35)
@@ -343,8 +343,8 @@ def test_hysteresis_suppresses_borderline_rank_26_to_35_churn_and_tracks_turnove
     qvols["C27USDT"][35 * 24 : 42 * 24] += 1400.0
 
     # 3) Days 42..70 (before W7..W10): oscillate C24 & C25 back above C26 & C27, then back below,
-    #    keeping C24..C27 strictly within ranks 24..30 so hysteresis keeps ALL FOUR inside (0 churn)
-    #    while no-hysteresis (enter=25, exit=25) flips them in and out repeatedly!
+    #    keeping C24..C27 strictly within ranks 24..30 so the persistence band keeps all four in
+    #    (0 churn) while strict enter=25/exit=25 flips them in and out repeatedly!
     qvols["C24USDT"][42 * 24 : 49 * 24] += 1500.0
     qvols["C25USDT"][42 * 24 : 49 * 24] += 1500.0
     qvols["C26USDT"][49 * 24 : 56 * 24] += 1800.0
@@ -371,41 +371,41 @@ def test_hysteresis_suppresses_borderline_rank_26_to_35_churn_and_tracks_turnove
         for sym, arr in qvols.items()
     }
     specs = [_make_contract_spec(sym, onboard_date_ms=start_ms) for sym in qvols]
-    store = _write_store_fixture(tmp_path / "hysteresis_store", bars_by_symbol=bars, specs=specs)
+    store = _write_store_fixture(tmp_path / "persistence_store", bars_by_symbol=bars, specs=specs)
 
-    hyst_res = build_dynamic_universe(
+    band_res = build_dynamic_universe(
         store,
         UniverseConfig(frequency="weekly", enter_rank=25, exit_rank=35, min_listing_days=30),
     )
-    no_hyst_res = build_dynamic_universe(
+    strict_res = build_dynamic_universe(
         store,
         UniverseConfig(frequency="weekly", enter_rank=25, exit_rank=25, min_listing_days=30),
     )
 
     # W5 (2024-02-05): initial entry of top 25 (C01..C25).
     w5 = _utc_ms(2024, 2, 5, 0)
-    assert len(hyst_res.members_at(w5)) == 25
-    assert set(hyst_res.members_at(w5)) == {f"C{i:02d}USDT" for i in range(1, 26)}
+    assert len(band_res.members_at(w5)) == 25
+    assert set(band_res.members_at(w5)) == {f"C{i:02d}USDT" for i in range(1, 26)}
 
-    # W6 (2024-02-12): C26 & C27 enter top 25 while C24 & C25 stay in buffer (<= 35) -> 27 members.
+    # W6 (2024-02-12): C26 & C27 enter top 25 while C24 & C25 stay in retention band -> 27 members.
     w6 = _utc_ms(2024, 2, 12, 0)
-    w6_members = set(hyst_res.members_at(w6))
+    w6_members = set(band_res.members_at(w6))
     assert len(w6_members) == 27
     assert {"C24USDT", "C25USDT", "C26USDT", "C27USDT"}.issubset(w6_members)
 
-    # Across oscillation weeks W7..W9, hysteresis keeps C24..C27 with zero exits.
+    # Across oscillation weeks W7..W9, rank persistence keeps C24..C27 with zero exits.
     w7, w8, w9 = _utc_ms(2024, 2, 19, 0), _utc_ms(2024, 2, 26, 0), _utc_ms(2024, 3, 4, 0)
     for boundary in (w7, w8, w9):
         assert {"C24USDT", "C25USDT", "C26USDT", "C27USDT"}.issubset(
-            set(hyst_res.members_at(boundary))
+            set(band_res.members_at(boundary))
         )
 
     # By W14 (2024-04-08), C25 collapsed to rank #40 (> 35) and must have exited with rank_exit.
     w14 = _utc_ms(2024, 4, 8, 0)
-    assert "C25USDT" not in hyst_res.members_at(w14)
+    assert "C25USDT" not in band_res.members_at(w14)
     c25_exits = [
         ev
-        for ev in hyst_res.events
+        for ev in band_res.events
         if ev.symbol == "C25USDT" and ev.action == "exit" and ev.reason == "rank_exit"
     ]
     assert len(c25_exits) == 1
@@ -414,20 +414,20 @@ def test_hysteresis_suppresses_borderline_rank_26_to_35_churn_and_tracks_turnove
 
     # W16 (2024-04-22): C25 recovered only to rank #32 (26..35) -> MUST NOT re-enter!
     w16 = _utc_ms(2024, 4, 22, 0)
-    assert "C25USDT" not in hyst_res.members_at(w16)
+    assert "C25USDT" not in band_res.members_at(w16)
 
     # W18 (2024-05-06): C25 surged back into top 25 -> MUST re-enter!
     w18 = _utc_ms(2024, 5, 6, 0)
-    assert "C25USDT" in hyst_res.members_at(w18)
+    assert "C25USDT" in band_res.members_at(w18)
 
-    # Hysteresis must dramatically reduce turnover and total exit churn vs enter=25/exit=25.
-    assert isinstance(hyst_res.summary, UniverseSummary)
-    assert all(isinstance(ev, UniverseEvent) for ev in hyst_res.events)
-    assert hyst_res.summary.total_exits < no_hyst_res.summary.total_exits
-    assert hyst_res.summary.mean_rebalance_turnover < no_hyst_res.summary.mean_rebalance_turnover
-    assert hyst_res.summary.rank_exit_count == 1
-    assert hyst_res.summary.min_member_count == 25
-    assert hyst_res.summary.max_member_count == 27
+    # Rank persistence dramatically reduces turnover and exit churn vs strict enter=25/exit=25.
+    assert isinstance(band_res.summary, UniverseSummary)
+    assert all(isinstance(ev, UniverseEvent) for ev in band_res.events)
+    assert band_res.summary.total_exits < strict_res.summary.total_exits
+    assert band_res.summary.mean_rebalance_turnover < strict_res.summary.mean_rebalance_turnover
+    assert band_res.summary.rank_exit_count == 1
+    assert band_res.summary.min_member_count == 25
+    assert band_res.summary.max_member_count == 27
 
 
 def test_universe_breaks_equal_volume_ties_deterministically_by_symbol(tmp_path: Path) -> None:
@@ -611,7 +611,7 @@ def test_multi_year_prefix_invariance_with_new_listings_and_delisted_contracts(
         res_trunc.tradable_mask.loc[:early_cutoff_ms, trunc_cols],
     )
 
-    # Sliced query [2023-01-01, 2023-07-01] must preserve hysteresis warmup from 2022 history.
+    # Sliced query [2023-01-01, 2023-07-01] must preserve rank-persistence warmup from 2022 history.
     slice_start = datetime(2023, 1, 1, 0, 0, tzinfo=UTC)
     slice_end = datetime(2023, 7, 1, 0, 0, tzinfo=UTC)
     res_sliced = build_dynamic_universe(store_orig, cfg, start_utc=slice_start, end_utc=slice_end)
@@ -778,17 +778,24 @@ def test_forced_flatten_flags_rank_exit_impending_delisting_status_flip_and_trad
     assert [ev for ev in res.events if ev.symbol == "LOWDELISTUSDT"] == []
 
     # 3) HALTUSDT halts unexpectedly after Feb 16 05:00 UTC (no lookahead at 05:00; exits 06:00).
+    #    force_flatten stays True through the next 4h/8h Decision Bar (08:00), clearing at 09:00.
     assert bool(res.tradable_mask.loc[halt_last_bar_ms, "HALTUSDT"]) is True
     assert bool(res.force_flatten_mask.loc[halt_last_bar_ms, "HALTUSDT"]) is False
     halt_detect_ms = halt_last_bar_ms + HOUR_MS
     assert bool(res.tradable_mask.loc[halt_detect_ms, "HALTUSDT"]) is False
     assert bool(res.force_flatten_mask.loc[halt_detect_ms, "HALTUSDT"]) is True
-    assert bool(res.force_flatten_mask.loc[halt_detect_ms + HOUR_MS, "HALTUSDT"]) is False
+    assert bool(res.force_flatten_mask.loc[_utc_ms(2024, 2, 16, 8), "HALTUSDT"]) is True
+    assert bool(res.force_flatten_mask.loc[_utc_ms(2024, 2, 16, 9), "HALTUSDT"]) is False
     halt_exits = [ev for ev in res.events if ev.symbol == "HALTUSDT" and ev.action == "exit"]
     assert len(halt_exits) == 1
     assert halt_exits[0].decision_bar_ms == halt_detect_ms
     assert halt_exits[0].reason == "trading_halt"
     assert halt_exits[0].force_flatten is True
+
+    # Verify next rebalance snapshot (W7 = Feb 19) reconciles mid-period exits with turnover.
+    w7_snap = next(s for s in res.snapshots if s.decision_bar_ms == _utc_ms(2024, 2, 19, 0))
+    assert set(w7_snap.mid_period_exited) == {"LUNAUSDT", "HALTUSDT", "SETTLEUSDT"}
+    assert w7_snap.turnover > 0.0
 
     # 4) SETTLEUSDT flips status to SETTLING at settle_flip_ms (Feb 16 14:00 UTC).
     assert bool(res.tradable_mask.loc[settle_flip_ms - HOUR_MS, "SETTLEUSDT"]) is True
@@ -979,3 +986,136 @@ def test_cli_data_universe_reports_clean_error_on_empty_store_or_invalid_args(
     )
     assert bad_code == 1
     assert "exit_rank" in bad_err.getvalue()
+
+
+def test_cli_data_universe_reports_active_composition_for_interval_without_rebalance_boundary(
+    tmp_path: Path,
+) -> None:
+    """Querying an arbitrary mid-week interval with no rebalance boundary reports active members."""
+    start_ms = _utc_ms(2024, 1, 1, 0)
+    total_hours = 45 * 24
+    # Create 10 eligible contracts to also verify CLI output does not truncate past 8 symbols.
+    bars = {
+        f"M{i:02d}USDT": _make_bars_frame(
+            f"M{i:02d}USDT",
+            start_ms=start_ms,
+            hours=total_hours,
+            hourly_quote_volumes=float(2000 - i * 100),
+        )
+        for i in range(1, 11)
+    }
+    specs = [_make_contract_spec(sym, onboard_date_ms=start_ms) for sym in bars]
+    store_dir = tmp_path / "midweek_store"
+    _write_store_fixture(store_dir, bars_by_symbol=bars, specs=specs)
+
+    # 2024-02-06 (Tue) through 2024-02-10 (Sat) contains ZERO weekly Monday boundaries.
+    json_out = io.StringIO()
+    json_err = io.StringIO()
+    code = run_cli(
+        [
+            "data",
+            "universe",
+            "--store",
+            str(store_dir),
+            "--start",
+            "2024-02-06",
+            "--end",
+            "2024-02-10",
+            "--frequency",
+            "weekly",
+            "--json",
+        ],
+        context=_cli_test_context(),
+        stdout=json_out,
+        stderr=json_err,
+    )
+    assert code == 0, json_err.getvalue()
+    payload = json.loads(json_out.getvalue())
+    assert payload["snapshots"] == []
+    assert payload["summary"]["rebalance_count"] == 0
+    assert payload["summary"]["min_member_count"] == 10
+    assert payload["summary"]["max_member_count"] == 10
+    assert payload["summary"]["mean_member_count"] == 10.0
+    assert payload["summary"]["unique_member_count"] == 10
+    assert payload["summary"]["initial_members"] == [f"M{i:02d}USDT" for i in range(1, 11)]
+    assert payload["summary"]["final_members"] == [f"M{i:02d}USDT" for i in range(1, 11)]
+
+    text_out = io.StringIO()
+    text_err = io.StringIO()
+    text_code = run_cli(
+        [
+            "data",
+            "universe",
+            "--store",
+            str(store_dir),
+            "--start",
+            "2024-02-06",
+            "--end",
+            "2024-02-10",
+            "--frequency",
+            "weekly",
+        ],
+        context=_cli_test_context(),
+        stdout=text_out,
+        stderr=text_err,
+    )
+    assert text_code == 0, text_err.getvalue()
+    text = text_out.getvalue()
+    assert "no rebalance boundary in range" in text
+    assert "M10USDT" in text
+    assert "members(min/mean/max)=10/10.0/10" in text
+
+
+def test_zero_lead_delisting_mode_preserves_truncation_invariance_until_final_bar(
+    tmp_path: Path,
+) -> None:
+    """With delisting_lead_hours=0, backfilled delisted metadata never alters bars < delist_ms."""
+    start_ms = _utc_ms(2024, 1, 1, 0)
+    total_hours = 50 * 24
+    delist_ms = _utc_ms(2024, 2, 15, 8)
+    luna_hours = (delist_ms - start_ms) // HOUR_MS
+
+    full_bars = {
+        "BTCUSDT": _make_bars_frame(
+            "BTCUSDT", start_ms=start_ms, hours=total_hours, hourly_quote_volumes=5000.0
+        ),
+        "LUNAUSDT": _make_bars_frame(
+            "LUNAUSDT", start_ms=start_ms, hours=luna_hours, hourly_quote_volumes=4000.0
+        ),
+    }
+    full_specs = [
+        _make_contract_spec("BTCUSDT", onboard_date_ms=start_ms),
+        _make_contract_spec(
+            "LUNAUSDT",
+            status="DELISTED",
+            onboard_date_ms=start_ms,
+            delivery_date_ms=delist_ms,
+            synced_at_ms=_utc_ms(2026, 1, 1),
+        ),
+    ]
+    full_store = _write_store_fixture(tmp_path / "full", bars_by_symbol=full_bars, specs=full_specs)
+
+    cutoff_ms = delist_ms - 6 * HOUR_MS  # Strictly inside what would be a 24h lead window.
+    trunc_bars = {
+        sym: df.loc[df["decision_bar_ms"] <= cutoff_ms].reset_index(drop=True)
+        for sym, df in full_bars.items()
+    }
+    trunc_specs = [
+        _make_contract_spec("BTCUSDT", onboard_date_ms=start_ms, synced_at_ms=cutoff_ms),
+        _make_contract_spec("LUNAUSDT", onboard_date_ms=start_ms, synced_at_ms=cutoff_ms),
+    ]
+    trunc_store = _write_store_fixture(
+        tmp_path / "trunc", bars_by_symbol=trunc_bars, specs=trunc_specs
+    )
+
+    cfg = UniverseConfig(frequency="weekly", min_listing_days=30, delisting_lead_hours=0)
+    res_full = build_dynamic_universe(full_store, cfg)
+    res_trunc = build_dynamic_universe(trunc_store, cfg)
+
+    pd.testing.assert_frame_equal(
+        res_full.tradable_mask.loc[:cutoff_ms],
+        res_trunc.tradable_mask.loc[:cutoff_ms],
+    )
+    assert bool(res_full.tradable_mask.loc[delist_ms - HOUR_MS, "LUNAUSDT"]) is True
+    assert bool(res_full.tradable_mask.loc[delist_ms, "LUNAUSDT"]) is False
+    assert bool(res_full.force_flatten_mask.loc[delist_ms, "LUNAUSDT"]) is True

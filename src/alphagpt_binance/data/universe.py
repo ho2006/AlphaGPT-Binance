@@ -1,9 +1,8 @@
-"""Strictly causal dynamic Universe builder with hysteresis and delisting handling."""
+"""Strictly causal dynamic Universe builder with rank persistence and delisting handling."""
 
 from __future__ import annotations
 
 import math
-import os
 from bisect import bisect_left, bisect_right
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -16,10 +15,22 @@ import pandas as pd
 import pyarrow as pa
 
 from alphagpt_binance.data.models import DAY_MS, HOUR_MS, DataError
-from alphagpt_binance.data.store import ParquetMarketStore, write_temp_json, write_temp_parquet
+from alphagpt_binance.data.store import (
+    ParquetMarketStore,
+    commit_pending_files,
+    rollback_pending_files,
+    write_temp_json,
+    write_temp_parquet,
+)
 from alphagpt_binance.runtime.clock import ensure_utc, to_utc_ms
 
 RebalanceFrequency = Literal["weekly", "monthly"]
+ContractExclusionReason = Literal[
+    "delivery_or_non_perpetual",
+    "non_usdt_contract",
+    "stablecoin",
+    "index",
+]
 UniverseEventAction = Literal["enter", "exit"]
 UniverseEventReason = Literal[
     "rank_enter",
@@ -76,6 +87,7 @@ DEFAULT_INDEX_BASE_ASSETS: frozenset[str] = frozenset(
 
 _SETTLING_STATUSES: frozenset[str] = frozenset({"SETTLING", "PRE_DELIVERING", "DELIVERING"})
 _DELISTED_STATUSES: frozenset[str] = frozenset({"CLOSE", "DELIVERED", "DELISTED"})
+_MAX_DECISION_CADENCE_MS: int = 8 * HOUR_MS
 
 UNIVERSE_SCHEDULE_SCHEMA: pa.Schema = pa.schema(
     [
@@ -87,6 +99,7 @@ UNIVERSE_SCHEDULE_SCHEMA: pa.Schema = pa.schema(
         ("members", pa.list_(pa.string())),
         ("entered", pa.list_(pa.string())),
         ("exited", pa.list_(pa.string())),
+        ("mid_period_exited", pa.list_(pa.string())),
     ]
 )
 
@@ -109,9 +122,21 @@ def _format_utc_ms(epoch_ms: int) -> str:
     return datetime.fromtimestamp(epoch_ms / 1000, tz=UTC).isoformat().replace("+00:00", "Z")
 
 
+def _ceil_decision_cadence_ms(bar_ms: int) -> int:
+    """Round `bar_ms` up to the next 8-hour UTC boundary so 1h/4h/8h portfolios observe exits."""
+    return ((bar_ms + _MAX_DECISION_CADENCE_MS - 1) // _MAX_DECISION_CADENCE_MS) * (
+        _MAX_DECISION_CADENCE_MS
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class UniverseConfig:
-    """Configuration for causal dynamic Universe construction."""
+    """Configuration for causal dynamic Universe construction.
+
+    `delisting_lead_hours` controls how many hours before a scheduled `delivery_date_ms`
+    an active contract is removed from the tradable Universe and marked for forced
+    flattening (set to `0` to disable advance pre-delisting lead on backfilled metadata).
+    """
 
     frequency: RebalanceFrequency = "weekly"
     enter_rank: int = 25
@@ -123,7 +148,6 @@ class UniverseConfig:
         default_factory=lambda: DEFAULT_STABLECOIN_BASE_ASSETS
     )
     excluded_index_bases: frozenset[str] = field(default_factory=lambda: DEFAULT_INDEX_BASE_ASSETS)
-    excluded_symbols: frozenset[str] = field(default_factory=frozenset)
 
     def __post_init__(self) -> None:
         if self.frequency not in ("weekly", "monthly"):
@@ -152,11 +176,6 @@ class UniverseConfig:
             "excluded_index_bases",
             frozenset(s.strip().upper() for s in self.excluded_index_bases if s.strip()),
         )
-        object.__setattr__(
-            self,
-            "excluded_symbols",
-            frozenset(s.strip().upper() for s in self.excluded_symbols if s.strip()),
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +188,13 @@ class _ContractMetaVersion:
     onboard_date_ms: int | None
     delivery_date_ms: int | None
     synced_at_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class _DelistingTrigger:
+    reason: UniverseEventReason
+    delivery_date_ms: int | None
+    flatten_until_ms: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,6 +264,7 @@ class UniverseSnapshot:
     members: tuple[str, ...]
     entered: tuple[str, ...]
     exited: tuple[str, ...]
+    mid_period_exited: tuple[str, ...]
     eligible_count: int
     turnover: float
 
@@ -271,6 +298,8 @@ class UniverseSummary:
     delisting_exit_count: int
     halt_exit_count: int
     force_flatten_event_count: int
+    initial_members: tuple[str, ...]
+    final_members: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,7 +311,7 @@ class UniverseResult:
     force_flatten_mask: pd.DataFrame
     snapshots: tuple[UniverseSnapshot, ...]
     events: tuple[UniverseEvent, ...]
-    excluded_contracts: dict[str, str]
+    excluded_contracts: dict[str, ContractExclusionReason]
     summary: UniverseSummary
     _snapshot_times: tuple[int, ...] = field(repr=False)
     _snapshot_members: tuple[tuple[str, ...], ...] = field(repr=False)
@@ -318,101 +347,138 @@ class UniverseResult:
             "events": [asdict(ev) for ev in self.events],
         }
 
+    def format_text_report(self) -> str:
+        """Render a concise, human-readable Universe summary, schedule, and exit digest."""
+        s = self.summary
+        lines = [
+            (
+                f"Universe summary [{s.start_utc} .. {s.end_utc}] | "
+                f"frequency={s.frequency} | rank_band=enter<={s.enter_rank}/exit>{s.exit_rank} | "
+                f"min_listing={s.min_listing_days}d | delisting_lead={s.delisting_lead_hours}h"
+            ),
+            (
+                f"Decision Bars={s.decision_bar_count} | rebalances={s.rebalance_count} | "
+                f"members(min/mean/max)={s.min_member_count}/"
+                f"{s.mean_member_count:.1f}/{s.max_member_count} | "
+                f"unique={s.unique_member_count} | excluded={s.excluded_contract_count}"
+            ),
+            (
+                f"Rotation turnover(mean/max)={s.mean_rebalance_turnover:.2%}/"
+                f"{s.max_rebalance_turnover:.2%} | entries={s.total_entries} | "
+                f"exits={s.total_exits} (rank={s.rank_exit_count}, "
+                f"delisting={s.delisting_exit_count}, halt={s.halt_exit_count}) | "
+                f"force_flatten_events={s.force_flatten_event_count}"
+            ),
+        ]
+        if s.excluded_by_reason:
+            reasons = ", ".join(f"{k}={v}" for k, v in s.excluded_by_reason.items())
+            lines.append(f"Excluded contracts: {reasons}")
+
+        if self.snapshots:
+            lines.append("Rebalance schedule:")
+            for snap in self.snapshots:
+                members_str = ", ".join(snap.members)
+                mid_note = (
+                    f" | mid_period=-{len(snap.mid_period_exited)}"
+                    if snap.mid_period_exited
+                    else ""
+                )
+                lines.append(
+                    f"  {snap.decision_bar_utc} | n={len(snap.members)} | "
+                    f"+{len(snap.entered)}/-{len(snap.exited)}{mid_note} | "
+                    f"turnover={snap.turnover:.2%} | [{members_str}]"
+                )
+        else:
+            lines.append("Active Universe composition (no rebalance boundary in range):")
+            lines.append(f"  start ({s.start_utc}): [{', '.join(s.initial_members)}]")
+            if s.final_members != s.initial_members:
+                lines.append(f"  end ({s.end_utc}): [{', '.join(s.final_members)}]")
+
+        exit_events = [ev for ev in self.events if ev.action == "exit"]
+        if exit_events:
+            lines.append("Exit & delisting events:")
+            for ev in exit_events:
+                lines.append(
+                    f"  {ev.decision_bar_utc} | {ev.symbol} | reason={ev.reason} | "
+                    f"force_flatten={ev.force_flatten}"
+                )
+        return "\n".join(lines) + "\n"
+
     def export(self, output_dir: Path | str) -> dict[str, Path]:
         """Atomically export masks, schedule, events, and JSON summary into `output_dir`."""
-        root = Path(output_dir)
-        mask_schema = pa.schema(
-            [
-                ("decision_bar_ms", pa.int64()),
-                *((str(col), pa.bool_()) for col in self.tradable_mask.columns),
-            ]
-        )
-        tradable_frame = self.tradable_mask.reset_index()
-        flatten_frame = self.force_flatten_mask.reset_index()
+        return export_universe_result(self, output_dir)
 
-        schedule_frame = (
-            pd.DataFrame(
-                {
-                    "decision_bar_ms": [s.decision_bar_ms for s in self.snapshots],
-                    "decision_bar_utc": [s.decision_bar_utc for s in self.snapshots],
-                    "member_count": [len(s.members) for s in self.snapshots],
-                    "eligible_count": [s.eligible_count for s in self.snapshots],
-                    "turnover": [s.turnover for s in self.snapshots],
-                    "members": [list(s.members) for s in self.snapshots],
-                    "entered": [list(s.entered) for s in self.snapshots],
-                    "exited": [list(s.exited) for s in self.snapshots],
-                }
-            )
-            if self.snapshots
-            else pa.Table.from_pylist([], schema=UNIVERSE_SCHEDULE_SCHEMA).to_pandas()
-        )
-        events_frame = (
-            pd.DataFrame(
-                {
-                    "decision_bar_ms": [ev.decision_bar_ms for ev in self.events],
-                    "decision_bar_utc": [ev.decision_bar_utc for ev in self.events],
-                    "symbol": [ev.symbol for ev in self.events],
-                    "action": [ev.action for ev in self.events],
-                    "reason": [ev.reason for ev in self.events],
-                    "force_flatten": [ev.force_flatten for ev in self.events],
-                    "rank": [ev.rank for ev in self.events],
-                    "rolling_quote_volume": [ev.rolling_quote_volume for ev in self.events],
-                    "delivery_date_ms": [ev.delivery_date_ms for ev in self.events],
-                }
-            )
-            if self.events
-            else pa.Table.from_pylist([], schema=UNIVERSE_EVENTS_SCHEMA).to_pandas()
-        )
 
-        targets = {
-            "tradable_mask": root / "tradable_mask.parquet",
-            "force_flatten_mask": root / "force_flatten_mask.parquet",
-            "schedule": root / "schedule.parquet",
-            "events": root / "events.parquet",
-            "summary": root / "summary.json",
-        }
-        pending: list[tuple[Path, Path]] = []
-        try:
-            pending.append(
-                (
-                    write_temp_parquet(tradable_frame, targets["tradable_mask"], mask_schema),
-                    targets["tradable_mask"],
-                )
-            )
-            pending.append(
-                (
-                    write_temp_parquet(flatten_frame, targets["force_flatten_mask"], mask_schema),
-                    targets["force_flatten_mask"],
-                )
-            )
-            pending.append(
-                (
-                    write_temp_parquet(
-                        schedule_frame, targets["schedule"], UNIVERSE_SCHEDULE_SCHEMA
-                    ),
-                    targets["schedule"],
-                )
-            )
-            pending.append(
-                (
-                    write_temp_parquet(events_frame, targets["events"], UNIVERSE_EVENTS_SCHEMA),
-                    targets["events"],
-                )
-            )
-            pending.append(
-                (
-                    write_temp_json(self.to_report_dict(), targets["summary"]),
-                    targets["summary"],
-                )
-            )
-            for tmp_path, target_path in pending:
-                os.replace(tmp_path, target_path)
-        except Exception:
-            for tmp_path, _target in pending:
-                if tmp_path.exists():
-                    tmp_path.unlink(missing_ok=True)
-            raise
-        return targets
+def export_universe_result(result: UniverseResult, output_dir: Path | str) -> dict[str, Path]:
+    """Atomically write Universe Parquet masks, schedule, events, and JSON summary."""
+    root = Path(output_dir)
+    mask_schema = pa.schema(
+        [
+            ("decision_bar_ms", pa.int64()),
+            *((str(col), pa.bool_()) for col in result.tradable_mask.columns),
+        ]
+    )
+    schedule_frame = (
+        pd.DataFrame(
+            {
+                "decision_bar_ms": [s.decision_bar_ms for s in result.snapshots],
+                "decision_bar_utc": [s.decision_bar_utc for s in result.snapshots],
+                "member_count": [len(s.members) for s in result.snapshots],
+                "eligible_count": [s.eligible_count for s in result.snapshots],
+                "turnover": [s.turnover for s in result.snapshots],
+                "members": [list(s.members) for s in result.snapshots],
+                "entered": [list(s.entered) for s in result.snapshots],
+                "exited": [list(s.exited) for s in result.snapshots],
+                "mid_period_exited": [list(s.mid_period_exited) for s in result.snapshots],
+            }
+        )
+        if result.snapshots
+        else pa.Table.from_pylist([], schema=UNIVERSE_SCHEDULE_SCHEMA).to_pandas()
+    )
+    events_frame = (
+        pd.DataFrame(
+            {
+                "decision_bar_ms": [ev.decision_bar_ms for ev in result.events],
+                "decision_bar_utc": [ev.decision_bar_utc for ev in result.events],
+                "symbol": [ev.symbol for ev in result.events],
+                "action": [ev.action for ev in result.events],
+                "reason": [ev.reason for ev in result.events],
+                "force_flatten": [ev.force_flatten for ev in result.events],
+                "rank": [ev.rank for ev in result.events],
+                "rolling_quote_volume": [ev.rolling_quote_volume for ev in result.events],
+                "delivery_date_ms": [ev.delivery_date_ms for ev in result.events],
+            }
+        )
+        if result.events
+        else pa.Table.from_pylist([], schema=UNIVERSE_EVENTS_SCHEMA).to_pandas()
+    )
+
+    targets = {
+        "tradable_mask": root / "tradable_mask.parquet",
+        "force_flatten_mask": root / "force_flatten_mask.parquet",
+        "schedule": root / "schedule.parquet",
+        "events": root / "events.parquet",
+        "summary": root / "summary.json",
+    }
+    pending: list[tuple[Path, Path]] = []
+    try:
+        parquet_jobs: tuple[tuple[str, pd.DataFrame, pa.Schema], ...] = (
+            ("tradable_mask", result.tradable_mask.reset_index(), mask_schema),
+            ("force_flatten_mask", result.force_flatten_mask.reset_index(), mask_schema),
+            ("schedule", schedule_frame, UNIVERSE_SCHEDULE_SCHEMA),
+            ("events", events_frame, UNIVERSE_EVENTS_SCHEMA),
+        )
+        for key, frame, schema in parquet_jobs:
+            target = targets[key]
+            pending.append((write_temp_parquet(frame, target, schema), target))
+        pending.append(
+            (write_temp_json(result.to_report_dict(), targets["summary"]), targets["summary"])
+        )
+        commit_pending_files(pending)
+    except Exception:
+        rollback_pending_files(pending)
+        raise
+    return targets
 
 
 def _load_contract_versions(
@@ -449,10 +515,8 @@ def _static_exclusion_reason(
     symbol: str,
     meta: _ContractMetaVersion | None,
     config: UniverseConfig,
-) -> str | None:
+) -> ContractExclusionReason | None:
     sym = symbol.upper()
-    if sym in config.excluded_symbols:
-        return "explicitly_excluded"
     if "_" in sym:
         return "delivery_or_non_perpetual"
     if meta is not None:
@@ -483,7 +547,15 @@ def _resolve_meta_at(
     versions: tuple[_ContractMetaVersion, ...] | None,
     bar_ms: int,
 ) -> tuple[_ContractMetaVersion | None, bool]:
-    """Return `(meta_version, observed_live)` known causally at `bar_ms`."""
+    """Return `(meta_version, observed_live)` known causally at `bar_ms`.
+
+    When metadata versions exist with `synced_at_ms <= bar_ms`, returns the latest such
+    point-in-time version with `observed_live=True` (future metadata versions remain invisible).
+    When all metadata snapshots were backfilled after `bar_ms` (`synced_at_ms > bar_ms`),
+    returns the earliest snapshot with `observed_live=False`: future `status="DELISTED"` is
+    ignored to prevent survivorship bias, while scheduled `delivery_date_ms` models Binance's
+    advance delisting notice within `delisting_lead_hours`.
+    """
     if not versions:
         return None, False
     latest_le: _ContractMetaVersion | None = None
@@ -494,7 +566,6 @@ def _resolve_meta_at(
             break
     if latest_le is not None:
         return latest_le, True
-    # Historical backfill case: all metadata snapshots were synced after `bar_ms`.
     return versions[0], False
 
 
@@ -504,31 +575,60 @@ def _delisting_trigger_at(
     observed_live: bool,
     bar_ms: int,
     delisting_lead_ms: int,
-) -> tuple[UniverseEventReason, int | None, int] | None:
-    """Return `(reason, delivery_date_ms, flatten_until_ms)` when delisting applies at `bar_ms`."""
+) -> _DelistingTrigger | None:
+    """Return a `_DelistingTrigger` when scheduled delisting or live status triggers at `bar_ms`."""
     if meta is None:
         return None
     delivery_ms = meta.delivery_date_ms
     if delivery_ms is not None and bar_ms + delisting_lead_ms >= delivery_ms:
         if bar_ms < delivery_ms:
-            return ("impending_delisting", delivery_ms, delivery_ms)
-        return ("delisted", delivery_ms, bar_ms)
-    if observed_live:
-        if meta.status in _SETTLING_STATUSES:
-            flatten_until = (
-                delivery_ms
-                if delivery_ms is not None and bar_ms <= delivery_ms <= bar_ms + delisting_lead_ms
-                else bar_ms
+            return _DelistingTrigger(
+                reason="impending_delisting",
+                delivery_date_ms=delivery_ms,
+                flatten_until_ms=delivery_ms,
             )
-            return ("impending_delisting", delivery_ms, flatten_until)
-        if meta.status in _DELISTED_STATUSES:
-            flatten_until = (
-                delivery_ms
-                if delivery_ms is not None and bar_ms <= delivery_ms <= bar_ms + delisting_lead_ms
-                else bar_ms
-            )
-            return ("delisted", delivery_ms, flatten_until)
+        return _DelistingTrigger(
+            reason="delisted",
+            delivery_date_ms=delivery_ms,
+            flatten_until_ms=_ceil_decision_cadence_ms(bar_ms),
+        )
+    if observed_live and (meta.status in _SETTLING_STATUSES or meta.status in _DELISTED_STATUSES):
+        reason: UniverseEventReason = (
+            "impending_delisting" if meta.status in _SETTLING_STATUSES else "delisted"
+        )
+        if delivery_ms is not None and bar_ms <= delivery_ms <= bar_ms + delisting_lead_ms:
+            flatten_until = max(delivery_ms, _ceil_decision_cadence_ms(bar_ms))
+        else:
+            flatten_until = _ceil_decision_cadence_ms(bar_ms)
+        return _DelistingTrigger(
+            reason=reason,
+            delivery_date_ms=delivery_ms,
+            flatten_until_ms=flatten_until,
+        )
     return None
+
+
+def _make_exit_event(
+    *,
+    bar_ms: int,
+    bar_utc: str,
+    symbol: str,
+    reason: UniverseEventReason,
+    rank: int | None = None,
+    rolling_quote_volume: float | None = None,
+    delivery_date_ms: int | None = None,
+) -> UniverseEvent:
+    return UniverseEvent(
+        decision_bar_ms=bar_ms,
+        decision_bar_utc=bar_utc,
+        symbol=symbol,
+        action="exit",
+        reason=reason,
+        force_flatten=True,
+        rank=rank,
+        rolling_quote_volume=rolling_quote_volume,
+        delivery_date_ms=delivery_date_ms,
+    )
 
 
 def _compute_set_turnover(prev_members: set[str], curr_members: set[str]) -> float:
@@ -537,8 +637,7 @@ def _compute_set_turnover(prev_members: set[str], curr_members: set[str]) -> flo
     denom = len(prev_members) + len(curr_members)
     if denom == 0:
         return 0.0
-    symmetric_diff = len(prev_members ^ curr_members)
-    return symmetric_diff / denom
+    return len(prev_members ^ curr_members) / denom
 
 
 def _next_boundary_ms(epoch_ms: int, frequency: RebalanceFrequency) -> int:
@@ -556,7 +655,7 @@ def _next_boundary_ms(epoch_ms: int, frequency: RebalanceFrequency) -> int:
     return to_utc_ms(datetime(day_start.year, day_start.month + 1, 1, tzinfo=UTC))
 
 
-def _step_boundary_ms(boundary_ms: int, frequency: RebalanceFrequency) -> int:
+def _advance_boundary_ms(boundary_ms: int, frequency: RebalanceFrequency) -> int:
     if frequency == "weekly":
         return boundary_ms + 7 * DAY_MS
     dt = datetime.fromtimestamp(boundary_ms / 1000, tz=UTC)
@@ -613,14 +712,14 @@ def build_dynamic_universe(
         )
 
     sorted_symbols = tuple(sorted(histories))
-    excluded_contracts: dict[str, str] = {}
+    excluded_contracts: dict[str, ContractExclusionReason] = {}
     eligible_candidates: list[str] = []
     for symbol in sorted_symbols:
         versions = meta_versions.get(symbol)
         earliest_meta = versions[0] if versions else None
-        reason = _static_exclusion_reason(symbol, earliest_meta, resolved_cfg)
-        if reason is not None:
-            excluded_contracts[symbol] = reason
+        excl_reason = _static_exclusion_reason(symbol, earliest_meta, resolved_cfg)
+        if excl_reason is not None:
+            excluded_contracts[symbol] = excl_reason
         else:
             eligible_candidates.append(symbol)
 
@@ -641,12 +740,11 @@ def build_dynamic_universe(
     min_listing_ms = resolved_cfg.min_listing_days * DAY_MS
     delisting_lead_ms = resolved_cfg.delisting_lead_hours * HOUR_MS
 
-    # Track rebalance boundaries from the earliest grid bar through effective_end_ms.
     rebalance_set: set[int] = set()
     boundary = _next_boundary_ms(full_grid[0], resolved_cfg.frequency)
     while boundary <= effective_end_ms:
         rebalance_set.add(boundary)
-        boundary = _step_boundary_ms(boundary, resolved_cfg.frequency)
+        boundary = _advance_boundary_ms(boundary, resolved_cfg.frequency)
 
     eval_grid = [bar for bar in full_grid if bar <= effective_end_ms]
     output_bar_to_row = {bar: idx for idx, bar in enumerate(output_grid)}
@@ -655,6 +753,7 @@ def build_dynamic_universe(
 
     active_members: list[str] = []
     prev_snapshot_set: set[str] = set()
+    mid_period_exits_since_snapshot: list[str] = []
     flatten_until_by_sym: dict[str, int] = {}
     all_snapshots: list[UniverseSnapshot] = []
     output_snapshots: list[UniverseSnapshot] = []
@@ -669,18 +768,18 @@ def build_dynamic_universe(
 
         if bar_ms in rebalance_set:
             ranked_entries: list[tuple[float, str]] = []
-            delisting_info_by_sym: dict[str, tuple[UniverseEventReason, int | None, int]] = {}
+            delisting_by_sym: dict[str, _DelistingTrigger] = {}
             for sym in eligible_candidates:
                 hist = histories[sym]
                 meta, observed_live = _resolve_meta_at(meta_versions.get(sym), bar_ms)
-                delist_trigger = _delisting_trigger_at(
+                trigger = _delisting_trigger_at(
                     meta,
                     observed_live=observed_live,
                     bar_ms=bar_ms,
                     delisting_lead_ms=delisting_lead_ms,
                 )
-                if delist_trigger is not None:
-                    delisting_info_by_sym[sym] = delist_trigger
+                if trigger is not None:
+                    delisting_by_sym[sym] = trigger
                     continue
                 onboard_ms = meta.onboard_date_ms if meta is not None else None
                 if onboard_ms is not None and (bar_ms - onboard_ms) < min_listing_ms:
@@ -713,14 +812,16 @@ def build_dynamic_universe(
             bar_utc = _format_utc_ms(bar_ms)
 
             for sym in exited:
-                delist_info = delisting_info_by_sym.get(sym)
+                trigger = delisting_by_sym.get(sym)
                 sym_rank = rank_by_sym.get(sym)
                 delivery_ms_out: int | None = None
-                if delist_info is not None:
-                    exit_reason, delivery_ms_out, flatten_until = delist_info
+                if trigger is not None:
+                    exit_reason = trigger.reason
+                    delivery_ms_out = trigger.delivery_date_ms
+                    flatten_until = trigger.flatten_until_ms
                 elif not histories[sym].has_bar_at(bar_ms):
                     exit_reason = "trading_halt"
-                    flatten_until = bar_ms
+                    flatten_until = _ceil_decision_cadence_ms(bar_ms)
                 elif sym_rank is not None:
                     exit_reason = "rank_exit"
                     flatten_until = bar_ms
@@ -730,13 +831,11 @@ def build_dynamic_universe(
                 flatten_until_by_sym[sym] = flatten_until
                 if in_output_window:
                     output_events.append(
-                        UniverseEvent(
-                            decision_bar_ms=bar_ms,
-                            decision_bar_utc=bar_utc,
+                        _make_exit_event(
+                            bar_ms=bar_ms,
+                            bar_utc=bar_utc,
                             symbol=sym,
-                            action="exit",
                             reason=exit_reason,
-                            force_flatten=True,
                             rank=sym_rank,
                             rolling_quote_volume=qv_by_sym.get(sym),
                             delivery_date_ms=delivery_ms_out,
@@ -761,6 +860,8 @@ def build_dynamic_universe(
 
             turnover = _compute_set_turnover(prev_snapshot_set, new_set)
             had_prev_snapshot = bool(prev_snapshot_set)
+            mid_exited_tuple = tuple(dict.fromkeys(mid_period_exits_since_snapshot))
+            mid_period_exits_since_snapshot.clear()
             active_members = new_members
             prev_snapshot_set = new_set
 
@@ -770,6 +871,7 @@ def build_dynamic_universe(
                 members=tuple(active_members),
                 entered=entered,
                 exited=exited,
+                mid_period_exited=mid_exited_tuple,
                 eligible_count=len(ranked_entries),
                 turnover=turnover,
             )
@@ -783,44 +885,36 @@ def build_dynamic_universe(
             bar_utc = _format_utc_ms(bar_ms)
             for sym in active_members:
                 meta, observed_live = _resolve_meta_at(meta_versions.get(sym), bar_ms)
-                delist_trigger = _delisting_trigger_at(
+                trigger = _delisting_trigger_at(
                     meta,
                     observed_live=observed_live,
                     bar_ms=bar_ms,
                     delisting_lead_ms=delisting_lead_ms,
                 )
-                if delist_trigger is not None:
-                    exit_reason, delivery_ms_out, flatten_until = delist_trigger
-                    flatten_until_by_sym[sym] = flatten_until
+                if trigger is not None:
+                    flatten_until_by_sym[sym] = trigger.flatten_until_ms
+                    mid_period_exits_since_snapshot.append(sym)
                     if in_output_window:
                         output_events.append(
-                            UniverseEvent(
-                                decision_bar_ms=bar_ms,
-                                decision_bar_utc=bar_utc,
+                            _make_exit_event(
+                                bar_ms=bar_ms,
+                                bar_utc=bar_utc,
                                 symbol=sym,
-                                action="exit",
-                                reason=exit_reason,
-                                force_flatten=True,
-                                rank=None,
-                                rolling_quote_volume=None,
-                                delivery_date_ms=delivery_ms_out,
+                                reason=trigger.reason,
+                                delivery_date_ms=trigger.delivery_date_ms,
                             )
                         )
                     continue
                 if not histories[sym].has_bar_at(bar_ms):
-                    flatten_until_by_sym[sym] = bar_ms
+                    flatten_until_by_sym[sym] = _ceil_decision_cadence_ms(bar_ms)
+                    mid_period_exits_since_snapshot.append(sym)
                     if in_output_window:
                         output_events.append(
-                            UniverseEvent(
-                                decision_bar_ms=bar_ms,
-                                decision_bar_utc=bar_utc,
+                            _make_exit_event(
+                                bar_ms=bar_ms,
+                                bar_utc=bar_utc,
                                 symbol=sym,
-                                action="exit",
                                 reason="trading_halt",
-                                force_flatten=True,
-                                rank=None,
-                                rolling_quote_volume=None,
-                                delivery_date_ms=None,
                             )
                         )
                     continue
@@ -839,11 +933,12 @@ def build_dynamic_universe(
     force_flatten_mask = pd.DataFrame(force_flatten_arr, index=index, columns=list(sorted_symbols))
 
     excluded_by_reason: dict[str, int] = {}
-    for reason in excluded_contracts.values():
-        excluded_by_reason[reason] = excluded_by_reason.get(reason, 0) + 1
+    for excl in excluded_contracts.values():
+        excluded_by_reason[excl] = excluded_by_reason.get(excl, 0) + 1
     excluded_by_reason = dict(sorted(excluded_by_reason.items()))
 
-    populated_counts = [len(snap.members) for snap in output_snapshots if snap.members]
+    bar_member_counts = tradable_arr.sum(axis=1)
+    populated_bar_counts = bar_member_counts[bar_member_counts > 0]
     unique_members = {
         sym for col_idx, sym in enumerate(sorted_symbols) if tradable_arr[:, col_idx].any()
     }
@@ -864,6 +959,24 @@ def build_dynamic_universe(
     )
     force_flatten_event_count = sum(1 for ev in output_events if ev.force_flatten)
 
+    snapshot_times = tuple(snap.decision_bar_ms for snap in all_snapshots)
+    snapshot_members = tuple(snap.members for snap in all_snapshots)
+
+    def _ordered_active_at(bar_ms_val: int, row_idx: int) -> tuple[str, ...]:
+        active = {
+            sym
+            for col_idx, sym in enumerate(sorted_symbols)
+            if bool(tradable_arr[row_idx, col_idx])
+        }
+        if not active:
+            return ()
+        pos = bisect_right(snapshot_times, bar_ms_val) - 1
+        if pos >= 0:
+            ordered = [sym for sym in snapshot_members[pos] if sym in active]
+            if len(ordered) == len(active):
+                return tuple(ordered)
+        return tuple(sorted(active))
+
     summary = UniverseSummary(
         start_utc=_format_utc_ms(output_grid[0]),
         end_utc=_format_utc_ms(output_grid[-1]),
@@ -879,10 +992,10 @@ def build_dynamic_universe(
         excluded_contract_count=len(excluded_contracts),
         excluded_by_reason=excluded_by_reason,
         unique_member_count=len(unique_members),
-        min_member_count=min(populated_counts) if populated_counts else 0,
-        max_member_count=max(populated_counts) if populated_counts else 0,
+        min_member_count=int(populated_bar_counts.min()) if len(populated_bar_counts) > 0 else 0,
+        max_member_count=int(populated_bar_counts.max()) if len(populated_bar_counts) > 0 else 0,
         mean_member_count=(
-            sum(populated_counts) / len(populated_counts) if populated_counts else 0.0
+            float(populated_bar_counts.mean()) if len(populated_bar_counts) > 0 else 0.0
         ),
         mean_rebalance_turnover=(
             sum(output_transition_turnovers) / len(output_transition_turnovers)
@@ -898,6 +1011,8 @@ def build_dynamic_universe(
         delisting_exit_count=delisting_exit_count,
         halt_exit_count=halt_exit_count,
         force_flatten_event_count=force_flatten_event_count,
+        initial_members=_ordered_active_at(output_grid[0], 0),
+        final_members=_ordered_active_at(output_grid[-1], len(output_grid) - 1),
     )
 
     return UniverseResult(
@@ -908,6 +1023,6 @@ def build_dynamic_universe(
         events=tuple(output_events),
         excluded_contracts=excluded_contracts,
         summary=summary,
-        _snapshot_times=tuple(snap.decision_bar_ms for snap in all_snapshots),
-        _snapshot_members=tuple(snap.members for snap in all_snapshots),
+        _snapshot_times=snapshot_times,
+        _snapshot_members=snapshot_members,
     )

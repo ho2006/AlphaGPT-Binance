@@ -426,51 +426,7 @@ def _handle_data_universe(
         out.write(json.dumps(payload, indent=2) + "\n")
         return 0
 
-    summary = result.summary
-    out.write(
-        f"Universe summary [{summary.start_utc} .. {summary.end_utc}] | "
-        f"frequency={summary.frequency} | hysteresis=enter<={summary.enter_rank}/"
-        f"exit>{summary.exit_rank} | min_listing={summary.min_listing_days}d | "
-        f"delisting_lead={summary.delisting_lead_hours}h\n"
-    )
-    out.write(
-        f"Decision Bars={summary.decision_bar_count} | rebalances={summary.rebalance_count} | "
-        f"members(min/mean/max)={summary.min_member_count}/"
-        f"{summary.mean_member_count:.1f}/{summary.max_member_count} | "
-        f"unique={summary.unique_member_count} | excluded={summary.excluded_contract_count}\n"
-    )
-    out.write(
-        f"Rotation turnover(mean/max)={summary.mean_rebalance_turnover:.2%}/"
-        f"{summary.max_rebalance_turnover:.2%} | entries={summary.total_entries} | "
-        f"exits={summary.total_exits} (rank={summary.rank_exit_count}, "
-        f"delisting={summary.delisting_exit_count}, halt={summary.halt_exit_count}) | "
-        f"force_flatten_events={summary.force_flatten_event_count}\n"
-    )
-    if summary.excluded_by_reason:
-        reasons = ", ".join(f"{k}={v}" for k, v in summary.excluded_by_reason.items())
-        out.write(f"Excluded contracts: {reasons}\n")
-
-    if result.snapshots:
-        out.write("Rebalance schedule:\n")
-        for snap in result.snapshots:
-            preview = ", ".join(snap.members[:8])
-            if len(snap.members) > 8:
-                preview = f"{preview}, ... (+{len(snap.members) - 8})"
-            out.write(
-                f"  {snap.decision_bar_utc} | n={len(snap.members)} | "
-                f"+{len(snap.entered)}/-{len(snap.exited)} | "
-                f"turnover={snap.turnover:.2%} | [{preview}]\n"
-            )
-
-    exit_events = [ev for ev in result.events if ev.action == "exit"]
-    if exit_events:
-        out.write("Exit & delisting events:\n")
-        for ev in exit_events:
-            out.write(
-                f"  {ev.decision_bar_utc} | {ev.symbol} | reason={ev.reason} | "
-                f"force_flatten={ev.force_flatten}\n"
-            )
-
+    out.write(result.format_text_report())
     if exported_paths is not None:
         out.write(f"Exported Universe outputs to {args.export_dir}\n")
     return 0
