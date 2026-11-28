@@ -5,15 +5,36 @@ from __future__ import annotations
 import argparse
 import json
 import platform
+import re
 import sys
 from collections.abc import Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import asdict, dataclass
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from typing import TextIO
 
 from alphagpt_binance import __version__
+from alphagpt_binance.data import (
+    DataEndpoints,
+    DataError,
+    DataSyncConfig,
+    sync_usdm_data,
+)
+from alphagpt_binance.data.models import (
+    DEFAULT_REST_BASE_URL,
+    DEFAULT_VISION_BASE_URL,
+    DEFAULT_VISION_S3_URL,
+)
 from alphagpt_binance.research import research_dependencies_available
-from alphagpt_binance.runtime import Clock, HttpTransport, HttpxTransport, SystemClock
+from alphagpt_binance.runtime import (
+    Clock,
+    HttpTransport,
+    HttpTransportError,
+    HttpxTransport,
+    SystemClock,
+    ensure_utc,
+)
 
 COMMAND_NAMES: tuple[str, ...] = (
     "health",
@@ -25,12 +46,13 @@ COMMAND_NAMES: tuple[str, ...] = (
 )
 
 _UNIMPLEMENTED_COMMANDS: dict[str, str] = {
-    "data": "#3/#4",
     "research": "#7/#8",
     "backtest": "#6",
     "trade": "#9/#10/#11",
     "status": "#9",
 }
+
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +74,44 @@ class HealthStatus:
     research_extra_available: bool
     timestamp_utc: str
     commands: tuple[str, ...]
+
+
+def _parse_cli_utc_bound(raw: str, *, is_end: bool, now_utc: datetime) -> datetime | None:
+    text = raw.strip()
+    if _DATE_ONLY_RE.match(text):
+        parsed_date = date.fromisoformat(text)
+        start_of_day = datetime(parsed_date.year, parsed_date.month, parsed_date.day, tzinfo=UTC)
+        if not is_end:
+            return start_of_day
+        today_utc = now_utc.date()
+        if parsed_date > today_utc:
+            raise ValueError(f"End date {text} exceeds current UTC date {today_utc.isoformat()}")
+        if parsed_date == today_utc:
+            return None
+        return start_of_day + timedelta(days=1)
+
+    normalized = text.replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid UTC date or ISO-8601 datetime {raw!r}; "
+            "expected YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ"
+        ) from exc
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise ValueError(
+            f"ISO-8601 datetime {raw!r} must include a timezone offset or trailing 'Z'"
+        )
+    return ensure_utc(dt)
+
+
+def _parse_symbols_arg(raw: str | None) -> tuple[str, ...] | None:
+    if raw is None:
+        return None
+    parsed = tuple(part.strip().upper() for part in raw.split(",") if part.strip())
+    if not parsed:
+        raise ValueError("--symbols must contain at least one contract name")
+    return parsed
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -82,10 +142,77 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit health diagnostics as JSON.",
     )
 
-    subparsers.add_parser(
+    data_parser = subparsers.add_parser(
         "data",
         help="Synchronize Binance USD-M Parquet market data and inspect the dynamic Universe.",
     )
+    data_subparsers = data_parser.add_subparsers(dest="data_command", required=True)
+
+    data_sync_parser = data_subparsers.add_parser(
+        "sync",
+        help=(
+            "Synchronize Binance Vision archives and USD-M public REST data into "
+            "a validated partitioned Parquet store."
+        ),
+    )
+    data_sync_parser.add_argument(
+        "--store",
+        default="data/usdm",
+        help="Root directory of the partitioned Parquet market store (default: data/usdm).",
+    )
+    data_sync_parser.add_argument(
+        "--start",
+        default=None,
+        help="Inclusive UTC start date (YYYY-MM-DD) or ISO-8601 datetime.",
+    )
+    data_sync_parser.add_argument(
+        "--end",
+        default=None,
+        help=(
+            "UTC end date (YYYY-MM-DD, end-of-day inclusive) or exclusive ISO-8601 "
+            "Decision Bar boundary (defaults to latest closed Decision Bar)."
+        ),
+    )
+    data_sync_parser.add_argument(
+        "--symbols",
+        default=None,
+        help=(
+            "Comma-separated USD-M perpetual contracts to sync "
+            "(omit to auto-discover all historical contracts including delisted ones)."
+        ),
+    )
+    data_sync_parser.add_argument(
+        "--vision-base-url",
+        default=DEFAULT_VISION_BASE_URL,
+        help="Base URL for Binance Vision archive downloads.",
+    )
+    data_sync_parser.add_argument(
+        "--vision-s3-url",
+        default=DEFAULT_VISION_S3_URL,
+        help="S3 listing URL for Binance Vision contract discovery.",
+    )
+    data_sync_parser.add_argument(
+        "--rest-base-url",
+        default=DEFAULT_REST_BASE_URL,
+        help="Base URL for Binance USD-M public REST endpoints.",
+    )
+    data_sync_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-fetch and re-validate the requested range instead of resuming incrementally.",
+    )
+    data_sync_parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit the data sync summary as JSON.",
+    )
+
+    data_subparsers.add_parser(
+        "universe",
+        help="Inspect the causal dynamic Universe schedule and turnover summary.",
+    )
+
     subparsers.add_parser(
         "research",
         help="Run Purged Walk-Forward validation, Baseline Suite evaluation, and Factor discovery.",
@@ -141,6 +268,56 @@ def _handle_health(context: RuntimeContext, *, as_json: bool, out: TextIO) -> in
     return 0
 
 
+def _handle_data_sync(
+    args: argparse.Namespace,
+    *,
+    context: RuntimeContext,
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    now_utc = context.clock.now_utc()
+    try:
+        start_utc = (
+            _parse_cli_utc_bound(str(args.start), is_end=False, now_utc=now_utc)
+            if args.start is not None
+            else None
+        )
+        end_utc = (
+            _parse_cli_utc_bound(str(args.end), is_end=True, now_utc=now_utc)
+            if args.end is not None
+            else None
+        )
+        symbols = _parse_symbols_arg(args.symbols)
+        config = DataSyncConfig(
+            store_dir=Path(str(args.store)),
+            start_utc=start_utc,
+            end_utc=end_utc,
+            symbols=symbols,
+            endpoints=DataEndpoints(
+                vision_base_url=str(args.vision_base_url),
+                vision_s3_url=str(args.vision_s3_url),
+                rest_base_url=str(args.rest_base_url),
+            ),
+            force=bool(args.force),
+        )
+        report = sync_usdm_data(config, http=context.http, clock=context.clock)
+    except (DataError, HttpTransportError, ValueError) as exc:
+        err.write(f"Data sync failed: {exc}\n")
+        return 1
+
+    if args.as_json:
+        out.write(json.dumps(asdict(report), indent=2) + "\n")
+    else:
+        total_bars = sum(item.bars_written for item in report.symbol_reports)
+        out.write(
+            f"Synced {len(report.synced_symbols)}/{len(report.discovered_symbols)} contracts "
+            f"({total_bars} 1h bars, {report.contract_metadata_count} contract specs, "
+            f"{report.margin_bracket_count} margin brackets) into {report.store_dir} "
+            f"[{report.start_utc} .. {report.end_utc}]\n"
+        )
+    return 0
+
+
 def run_cli(
     argv: Sequence[str],
     *,
@@ -159,6 +336,13 @@ def run_cli(
     command: str = args.command
     if command == "health":
         return _handle_health(context, as_json=bool(args.as_json), out=out)
+
+    if command == "data":
+        data_command: str = args.data_command
+        if data_command == "sync":
+            return _handle_data_sync(args, context=context, out=out, err=err)
+        err.write("Command 'data universe' is not yet implemented (tracked in #4).\n")
+        return 1
 
     tracking = _UNIMPLEMENTED_COMMANDS[command]
     err.write(f"Command '{command}' is not yet implemented (tracked in {tracking}).\n")

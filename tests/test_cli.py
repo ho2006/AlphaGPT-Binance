@@ -70,6 +70,8 @@ def test_cli_health_default_text_output_is_human_readable() -> None:
         ["--help"],
         ["health", "--help"],
         ["data", "--help"],
+        ["data", "sync", "--help"],
+        ["data", "universe", "--help"],
         ["research", "--help"],
         ["backtest", "--help"],
         ["trade", "--help"],
@@ -88,7 +90,7 @@ def test_cli_help_succeeds_for_root_and_all_subcommands(argv: list[str]) -> None
 @pytest.mark.parametrize(
     ("argv", "expected_command"),
     [
-        (["data"], "data"),
+        (["data", "universe"], "data universe"),
         (["research"], "research"),
         (["backtest"], "backtest"),
         (["trade", "--mode", "dry-run"], "trade"),
