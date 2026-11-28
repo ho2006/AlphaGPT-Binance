@@ -52,3 +52,7 @@ python_version = "3.13"
 strict = true
 warn_unreachable = true
 mypy_path = "src"
+
+[[tool.mypy.overrides]]
+module = ["pandas", "pandas.*", "pyarrow", "pyarrow.*"]
+ignore_missing_imports = true
