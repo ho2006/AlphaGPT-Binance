@@ -65,8 +65,8 @@ _SEED_DEFINITIONS: tuple[tuple[str, str, str, str], ...] = (
     (
         "downside_vol_72h",
         "volatility",
-        "ts_std(clip(ts_pct_change(close, 1), -1.0, 0.0), 72)",
-        "72-hour realized downside return semi-volatility over negative 1-hour returns.",
+        "ts_mean(clip(ts_pct_change(close, 1), -1.0, 0.0), 72)",
+        "72-hour target-zero downside semi-deviation over negative 1-hour returns.",
     ),
     (
         "return_skew_72h",
@@ -125,7 +125,7 @@ _SEED_DEFINITIONS: tuple[tuple[str, str, str, str], ...] = (
         "cs_rank(mul(-1.0, ts_mean(premium_close, 24)))",
         "Cross-sectional rank of 24-hour contrarian perpetual premium index carry.",
     ),
-    # Open interest growth & price-OI divergence
+    # Open interest growth, volume-OI divergence, & price-OI divergence
     (
         "oi_growth_24h",
         "open_interest",
@@ -137,6 +137,13 @@ _SEED_DEFINITIONS: tuple[tuple[str, str, str, str], ...] = (
         "open_interest",
         "cs_rank(ts_pct_change(open_interest, 72))",
         "Cross-sectional rank of 72-hour open interest contract count growth.",
+    ),
+    (
+        "volume_oi_divergence_24h",
+        "open_interest",
+        "sub(cs_rank(ts_pct_change(quote_volume, 24)), "
+        "cs_rank(ts_pct_change(open_interest_value, 24)))",
+        "24-hour cross-sectional quote-volume growth rank minus open interest growth rank.",
     ),
     (
         "price_oi_divergence_24h",

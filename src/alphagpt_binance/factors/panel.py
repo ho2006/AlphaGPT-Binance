@@ -20,6 +20,11 @@ _BARS_NUMERIC_FIELDS: frozenset[str] = frozenset(
 )
 
 
+def _normalize_symbols(symbols: Sequence[str], *, deduplicate: bool) -> tuple[str, ...]:
+    cleaned = [sym.strip().upper() for sym in symbols if sym.strip()]
+    return tuple(dict.fromkeys(cleaned)) if deduplicate else tuple(cleaned)
+
+
 @dataclass(frozen=True, slots=True)
 class FactorPanel:
     """Immutable [T, N] FP64 market panel paired with a causal Universe mask."""
@@ -37,8 +42,8 @@ class FactorPanel:
             raise ValueError("decision_bars_ms must be strictly increasing")
         bars.setflags(write=False)
 
-        normalized_symbols = tuple(sym.strip().upper() for sym in self.symbols)
-        if not normalized_symbols or any(not sym for sym in normalized_symbols):
+        normalized_symbols = _normalize_symbols(self.symbols, deduplicate=False)
+        if len(normalized_symbols) != len(self.symbols) or not normalized_symbols:
             raise ValueError("symbols must be a non-empty sequence of contract names")
         if len(set(normalized_symbols)) != len(normalized_symbols):
             raise ValueError("symbols must not contain duplicates")
@@ -88,17 +93,6 @@ class FactorPanel:
                 f"Field {name!r} is missing from FactorPanel (available: {available})"
             )
         return arr
-
-    def to_dataframe(self, values: npt.NDArray[np.float64]) -> pd.DataFrame:
-        """Wrap a [T, N] Factor evaluation output in a DataFrame aligned to Decision Bars."""
-        arr = np.asarray(values, dtype=np.float64)
-        if arr.shape != self.shape:
-            raise ValueError(f"Expected array shape {self.shape}, got {arr.shape}")
-        return pd.DataFrame(
-            arr,
-            index=pd.Index(self.decision_bars_ms, name="decision_bar_ms"),
-            columns=list(self.symbols),
-        )
 
 
 def _align_causal_funding(
@@ -160,6 +154,7 @@ def load_factor_panel(
 
     bar_fields = tuple(name for name in requested_fields if name in _BARS_NUMERIC_FIELDS)
     need_funding = "funding_rate" in requested_fields
+    req_symbols = _normalize_symbols(symbols, deduplicate=True) if symbols is not None else None
 
     target_bars: npt.NDArray[np.int64]
     target_symbols: tuple[str, ...]
@@ -173,12 +168,11 @@ def load_factor_panel(
             mask_df = mask_df.loc[mask_df.index <= end_decision_bar_ms]
         if mask_df.empty:
             raise DataError("No Decision Bars remain in Universe mask for requested range")
-        if symbols is not None:
-            req_syms = tuple(dict.fromkeys(sym.strip().upper() for sym in symbols if sym.strip()))
-            missing_syms = [sym for sym in req_syms if sym not in mask_df.columns]
+        if req_symbols is not None:
+            missing_syms = [sym for sym in req_symbols if sym not in mask_df.columns]
             if missing_syms:
                 raise DataError(f"Requested contract(s) missing from Universe: {missing_syms}")
-            mask_df = mask_df.loc[:, list(req_syms)]
+            mask_df = mask_df.loc[:, list(req_symbols)]
         target_bars = mask_df.index.to_numpy(dtype=np.int64, copy=True)
         target_symbols = tuple(str(col).upper() for col in mask_df.columns)
         universe_mask = mask_df.to_numpy(dtype=bool, copy=True)
@@ -195,11 +189,7 @@ def load_factor_panel(
             for sym in target_symbols
         }
     else:
-        resolved_symbols = (
-            tuple(dict.fromkeys(sym.strip().upper() for sym in symbols if sym.strip()))
-            if symbols is not None
-            else store.list_symbols()
-        )
+        resolved_symbols = req_symbols if req_symbols is not None else store.list_symbols()
         if not resolved_symbols:
             raise DataError(f"No contracts available in store {store.root_dir}")
         read_cols = ("decision_bar_ms", *bar_fields)

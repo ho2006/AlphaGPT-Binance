@@ -10,6 +10,7 @@ import importlib
 import importlib.util
 import math
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -38,39 +39,31 @@ _INSTALL_HINT = (
 )
 
 
-def _torch_spec_present() -> bool:
+def _try_import_torch() -> TorchModule | None:
     try:
-        return importlib.util.find_spec("torch") is not None
-    except ValueError:
-        return False
+        if importlib.util.find_spec("torch") is None:
+            return None
+        return importlib.import_module("torch")
+    except (ModuleNotFoundError, ValueError):
+        return None
 
 
 def _require_torch() -> TorchModule:
-    if not _torch_spec_present():
+    torch = _try_import_torch()
+    if torch is None:
         raise RuntimeError(_INSTALL_HINT)
-    try:
-        return importlib.import_module("torch")
-    except ModuleNotFoundError as exc:
-        raise RuntimeError(_INSTALL_HINT) from exc
+    return torch
 
 
 def torch_backend_available() -> bool:
     """Return True when PyTorch is importable in the active environment."""
-    if not _torch_spec_present():
-        return False
-    try:
-        importlib.import_module("torch")
-    except ModuleNotFoundError:
-        return False
-    return True
+    return _try_import_torch() is not None
 
 
 def cuda_backend_available() -> bool:
     """Return True when PyTorch is installed and an NVIDIA CUDA device is available."""
-    if not torch_backend_available():
-        return False
-    torch = importlib.import_module("torch")
-    return bool(torch.cuda.is_available())
+    torch = _try_import_torch()
+    return torch is not None and bool(torch.cuda.is_available())
 
 
 def _ts_window_view_torch(
@@ -80,9 +73,34 @@ def _ts_window_view_torch(
 ) -> tuple[TorchTensor, TorchTensor]:
     win = x.unfold(0, window, 1)
     all_valid = torch.isfinite(win).all(dim=-1)
-    zero = x.new_zeros(())
-    safe_win = torch.where(all_valid.unsqueeze(-1), win, zero)
+    safe_win = torch.where(all_valid.unsqueeze(-1), win, x.new_zeros(()))
     return safe_win, all_valid
+
+
+def _ts_dispersion_tolerance_torch(
+    torch: TorchModule,
+    safe_win: TorchTensor,
+) -> tuple[TorchTensor, TorchTensor]:
+    """Scale-relative constant-window mask and dispersion tolerance matching CPU NumPy."""
+    win_max = safe_win.amax(dim=-1)
+    win_min = safe_win.amin(dim=-1)
+    tol = EPS * torch.clamp(torch.abs(safe_win).amax(dim=-1), min=1.0)
+    is_const = (win_max - win_min) <= tol
+    return is_const, tol
+
+
+def _ts_mean_std_torch(
+    torch: TorchModule,
+    safe_win: TorchTensor,
+    window: int,
+) -> tuple[TorchTensor, TorchTensor, TorchTensor, TorchTensor]:
+    mean = safe_win.mean(dim=-1)
+    diff = safe_win - mean.unsqueeze(-1)
+    var = (diff * diff).sum(dim=-1) / float(window - 1)
+    is_const, tol = _ts_dispersion_tolerance_torch(torch, safe_win)
+    raw_std = torch.sqrt(torch.clamp(var, min=0.0))
+    std = torch.where(is_const, safe_win.new_zeros(()), raw_std)
+    return mean, std, is_const, tol
 
 
 def _op_ts_mean_torch(torch: TorchModule, x: TorchTensor, window: int) -> TorchTensor:
@@ -90,9 +108,7 @@ def _op_ts_mean_torch(torch: TorchModule, x: TorchTensor, window: int) -> TorchT
     if int(x.shape[0]) < window:
         return out
     safe_win, all_valid = _ts_window_view_torch(torch, x, window)
-    mean = safe_win.mean(dim=-1)
-    nan_val = x.new_full((), float("nan"))
-    out[window - 1 :] = torch.where(all_valid, mean, nan_val)
+    out[window - 1 :] = torch.where(all_valid, safe_win.mean(dim=-1), x.new_full((), float("nan")))
     return out
 
 
@@ -101,12 +117,8 @@ def _op_ts_std_torch(torch: TorchModule, x: TorchTensor, window: int) -> TorchTe
     if int(x.shape[0]) < window:
         return out
     safe_win, all_valid = _ts_window_view_torch(torch, x, window)
-    mean = safe_win.mean(dim=-1, keepdim=True)
-    diff = safe_win - mean
-    var = (diff * diff).sum(dim=-1) / float(window - 1)
-    std = torch.sqrt(torch.clamp(var, min=0.0))
-    nan_val = x.new_full((), float("nan"))
-    out[window - 1 :] = torch.where(all_valid, std, nan_val)
+    _mean, std, _is_const, _tol = _ts_mean_std_torch(torch, safe_win, window)
+    out[window - 1 :] = torch.where(all_valid, std, x.new_full((), float("nan")))
     return out
 
 
@@ -115,18 +127,12 @@ def _op_ts_zscore_torch(torch: TorchModule, x: TorchTensor, window: int) -> Torc
     if int(x.shape[0]) < window:
         return out
     safe_win, all_valid = _ts_window_view_torch(torch, x, window)
-    mean = safe_win.mean(dim=-1, keepdim=True)
-    diff = safe_win - mean
-    var = (diff * diff).sum(dim=-1) / float(window - 1)
-    std = torch.sqrt(torch.clamp(var, min=0.0))
+    mean, std, is_const, tol = _ts_mean_std_torch(torch, safe_win, window)
     curr = safe_win[..., -1]
-    zero = x.new_zeros(())
-    one = x.new_ones(())
-    nan_val = x.new_full((), float("nan"))
-    has_std = std > EPS
-    safe_std = torch.where(has_std, std, one)
-    z = torch.where(has_std, (curr - mean.squeeze(-1)) / safe_std, zero)
-    out[window - 1 :] = torch.where(all_valid, z, nan_val)
+    has_std = (~is_const) & (std > tol)
+    safe_std = torch.where(has_std, std, x.new_ones(()))
+    z = torch.where(has_std, (curr - mean) / safe_std, x.new_zeros(()))
+    out[window - 1 :] = torch.where(all_valid, z, x.new_full((), float("nan")))
     return out
 
 
@@ -138,9 +144,8 @@ def _op_ts_delta_torch(torch: TorchModule, x: TorchTensor, window: int) -> Torch
     prev = x[:-window]
     valid = torch.isfinite(curr) & torch.isfinite(prev)
     zero = x.new_zeros(())
-    nan_val = x.new_full((), float("nan"))
     diff = torch.where(valid, curr, zero) - torch.where(valid, prev, zero)
-    out[window:] = torch.where(valid & torch.isfinite(diff), diff, nan_val)
+    out[window:] = torch.where(valid & torch.isfinite(diff), diff, x.new_full((), float("nan")))
     return out
 
 
@@ -151,13 +156,10 @@ def _op_ts_pct_change_torch(torch: TorchModule, x: TorchTensor, window: int) -> 
     curr = x[window:]
     prev = x[:-window]
     valid = torch.isfinite(curr) & torch.isfinite(prev) & (torch.abs(prev) > EPS)
-    zero = x.new_zeros(())
-    one = x.new_ones(())
-    nan_val = x.new_full((), float("nan"))
-    safe_curr = torch.where(valid, curr, zero)
-    safe_prev = torch.where(valid, prev, one)
+    safe_curr = torch.where(valid, curr, x.new_zeros(()))
+    safe_prev = torch.where(valid, prev, x.new_ones(()))
     pct = (safe_curr - safe_prev) / safe_prev
-    out[window:] = torch.where(valid & torch.isfinite(pct), pct, nan_val)
+    out[window:] = torch.where(valid & torch.isfinite(pct), pct, x.new_full((), float("nan")))
     return out
 
 
@@ -170,8 +172,7 @@ def _op_ts_rank_torch(torch: TorchModule, x: TorchTensor, window: int) -> TorchT
     less = (safe_win < curr).sum(dim=-1, dtype=torch.float64)
     equal = (safe_win == curr).sum(dim=-1, dtype=torch.float64)
     rank = (less + 0.5 * (equal - 1.0)) / float(window - 1)
-    nan_val = x.new_full((), float("nan"))
-    out[window - 1 :] = torch.where(all_valid, rank, nan_val)
+    out[window - 1 :] = torch.where(all_valid, rank, x.new_full((), float("nan")))
     return out
 
 
@@ -182,7 +183,6 @@ def _op_ts_ema_torch(torch: TorchModule, x: TorchTensor, window: int) -> TorchTe
     one_minus_alpha = 1.0 - alpha
 
     zero = x.new_zeros(())
-    nan_val = x.new_full((), float("nan"))
     valid = torch.isfinite(x)
     prev_valid = torch.zeros_like(valid)
     if t_len > 1:
@@ -202,7 +202,7 @@ def _op_ts_ema_torch(torch: TorchModule, x: TorchTensor, window: int) -> TorchTe
         b = torch.cat((b[:stride], new_b), dim=0)
         stride <<= 1
 
-    return torch.where(valid & torch.isfinite(b), b, nan_val)
+    return torch.where(valid & torch.isfinite(b), b, x.new_full((), float("nan")))
 
 
 def _op_ts_corr_torch(
@@ -218,22 +218,18 @@ def _op_ts_corr_torch(
     win_y = y.unfold(0, window, 1)
     all_valid = torch.isfinite(win_x).all(dim=-1) & torch.isfinite(win_y).all(dim=-1)
     zero = x.new_zeros(())
-    one = x.new_ones(())
-    nan_val = x.new_full((), float("nan"))
-
     sx = torch.where(all_valid.unsqueeze(-1), win_x, zero)
     sy = torch.where(all_valid.unsqueeze(-1), win_y, zero)
 
-    dx = sx - sx.mean(dim=-1, keepdim=True)
-    dy = sy - sy.mean(dim=-1, keepdim=True)
-    inv_dof = 1.0 / float(window - 1)
-    std_x = torch.sqrt(torch.clamp((dx * dx).sum(dim=-1) * inv_dof, min=0.0))
-    std_y = torch.sqrt(torch.clamp((dy * dy).sum(dim=-1) * inv_dof, min=0.0))
+    mean_x, std_x, is_const_x, tol_x = _ts_mean_std_torch(torch, sx, window)
+    mean_y, std_y, is_const_y, tol_y = _ts_mean_std_torch(torch, sy, window)
+    dx = sx - mean_x.unsqueeze(-1)
+    dy = sy - mean_y.unsqueeze(-1)
 
-    valid_corr = all_valid & (std_x > EPS) & (std_y > EPS)
-    denom = torch.where(valid_corr, float(window - 1) * std_x * std_y, one)
+    valid_corr = all_valid & (~is_const_x) & (~is_const_y) & (std_x > tol_x) & (std_y > tol_y)
+    denom = torch.where(valid_corr, float(window - 1) * std_x * std_y, x.new_ones(()))
     corr = torch.clamp((dx * dy).sum(dim=-1) / denom, min=-1.0, max=1.0)
-    out[window - 1 :] = torch.where(valid_corr, corr, nan_val)
+    out[window - 1 :] = torch.where(valid_corr, corr, x.new_full((), float("nan")))
     return out
 
 
@@ -242,18 +238,18 @@ def _op_ts_skew_torch(torch: TorchModule, x: TorchTensor, window: int) -> TorchT
     if int(x.shape[0]) < window:
         return out
     safe_win, all_valid = _ts_window_view_torch(torch, x, window)
+    is_const, tol = _ts_dispersion_tolerance_torch(torch, safe_win)
     dx = safe_win - safe_win.mean(dim=-1, keepdim=True)
     m2 = (dx * dx).mean(dim=-1)
     m3 = (dx * dx * dx).mean(dim=-1)
     std_pop = torch.sqrt(torch.clamp(m2, min=0.0))
     adj = math.sqrt(float(window * (window - 1))) / float(window - 2)
-    zero = x.new_zeros(())
-    one = x.new_ones(())
-    nan_val = x.new_full((), float("nan"))
-    has_var = std_pop > EPS
-    denom = torch.where(has_var, std_pop * std_pop * std_pop, one)
-    skew = torch.where(has_var, adj * (m3 / denom), zero)
-    out[window - 1 :] = torch.where(all_valid & torch.isfinite(skew), skew, nan_val)
+    has_var = (~is_const) & (std_pop > tol)
+    denom = torch.where(has_var, std_pop * std_pop * std_pop, x.new_ones(()))
+    skew = torch.where(has_var, adj * (m3 / denom), x.new_zeros(()))
+    out[window - 1 :] = torch.where(
+        all_valid & torch.isfinite(skew), skew, x.new_full((), float("nan"))
+    )
     return out
 
 
@@ -265,10 +261,8 @@ def _op_cs_rank_torch(
     t_len, n_cols = int(x.shape[0]), int(x.shape[1])
     valid = universe_mask & torch.isfinite(x)
     n_valid = valid.sum(dim=1)
-    inf_val = x.new_full((), float("inf"))
-    nan_val = x.new_full((), float("nan"))
 
-    filled = torch.where(valid, x, inf_val)
+    filled = torch.where(valid, x, x.new_full((), float("inf")))
     sorted_vals, order = torch.sort(filled, dim=1, stable=True)
 
     pos = (
@@ -297,7 +291,7 @@ def _op_cs_rank_torch(
     sorted_scores = torch.where(
         valid_sorted & row_ok.unsqueeze(1),
         2.0 * avg_rank / denom - 1.0,
-        nan_val,
+        x.new_full((), float("nan")),
     )
 
     out = torch.empty_like(x)
@@ -305,20 +299,27 @@ def _op_cs_rank_torch(
     return out
 
 
+def _cs_valid_mean_torch(
+    torch: TorchModule,
+    x: TorchTensor,
+    universe_mask: TorchTensor,
+) -> tuple[TorchTensor, TorchTensor, TorchTensor, TorchTensor, TorchTensor]:
+    valid = universe_mask & torch.isfinite(x)
+    n_valid = valid.sum(dim=1, keepdim=True)
+    row_ok = n_valid >= 2
+    safe_x = torch.where(valid, x, x.new_zeros(()))
+    denom = torch.where(row_ok, n_valid, torch.ones_like(n_valid)).to(torch.float64)
+    mean = safe_x.sum(dim=1, keepdim=True) / denom
+    return valid, n_valid, row_ok, safe_x, mean
+
+
 def _op_cs_demean_torch(
     torch: TorchModule,
     x: TorchTensor,
     universe_mask: TorchTensor,
 ) -> TorchTensor:
-    valid = universe_mask & torch.isfinite(x)
-    n_valid = valid.sum(dim=1, keepdim=True)
-    row_ok = n_valid >= 2
-    zero = x.new_zeros(())
-    nan_val = x.new_full((), float("nan"))
-    safe_x = torch.where(valid, x, zero)
-    denom = torch.where(row_ok, n_valid, torch.ones_like(n_valid)).to(torch.float64)
-    mean = safe_x.sum(dim=1, keepdim=True) / denom
-    return torch.where(valid & row_ok, safe_x - mean, nan_val)
+    valid, _n_valid, row_ok, safe_x, mean = _cs_valid_mean_torch(torch, x, universe_mask)
+    return torch.where(valid & row_ok, safe_x - mean, x.new_full((), float("nan")))
 
 
 def _op_cs_zscore_torch(
@@ -326,79 +327,57 @@ def _op_cs_zscore_torch(
     x: TorchTensor,
     universe_mask: TorchTensor,
 ) -> TorchTensor:
-    valid = universe_mask & torch.isfinite(x)
-    n_valid = valid.sum(dim=1, keepdim=True)
-    row_ok = n_valid >= 2
+    valid, n_valid, row_ok, safe_x, mean = _cs_valid_mean_torch(torch, x, universe_mask)
     zero = x.new_zeros(())
-    one = x.new_ones(())
-    nan_val = x.new_full((), float("nan"))
-    safe_x = torch.where(valid, x, zero)
-    denom_n = torch.where(row_ok, n_valid, torch.ones_like(n_valid)).to(torch.float64)
-    mean = safe_x.sum(dim=1, keepdim=True) / denom_n
     diff = torch.where(valid, safe_x - mean, zero)
     denom_dof = torch.where(row_ok, n_valid - 1, torch.ones_like(n_valid)).to(torch.float64)
     var = (diff * diff).sum(dim=1, keepdim=True) / denom_dof
     std = torch.sqrt(torch.clamp(var, min=0.0))
-    has_std = std > EPS
-    safe_std = torch.where(has_std, std, one)
+
+    row_max = torch.where(valid, x, x.new_full((), float("-inf"))).amax(dim=1, keepdim=True)
+    row_min = torch.where(valid, x, x.new_full((), float("inf"))).amin(dim=1, keepdim=True)
+    row_max_abs = torch.where(valid, torch.abs(safe_x), zero).amax(dim=1, keepdim=True)
+    tol = EPS * torch.clamp(row_max_abs, min=1.0)
+    is_const = row_ok & ((row_max - row_min) <= tol)
+
+    has_std = row_ok & (~is_const) & (std > tol)
+    safe_std = torch.where(has_std, std, x.new_ones(()))
     z = torch.where(has_std, (safe_x - mean) / safe_std, zero)
-    return torch.where(valid & row_ok, z, nan_val)
+    return torch.where(valid & row_ok, z, x.new_full((), float("nan")))
 
 
-def _op_add_torch(torch: TorchModule, x: TorchTensor, y: TorchTensor) -> TorchTensor:
+def _apply_binary_finite_torch(
+    torch: TorchModule,
+    x: TorchTensor,
+    y: TorchTensor,
+    fn: Callable[[TorchTensor, TorchTensor], TorchTensor],
+) -> TorchTensor:
     valid = torch.isfinite(x) & torch.isfinite(y)
     zero = x.new_zeros(())
-    nan_val = x.new_full((), float("nan"))
-    res = torch.where(valid, x, zero) + torch.where(valid, y, zero)
-    return torch.where(valid & torch.isfinite(res), res, nan_val)
+    res = fn(torch.where(valid, x, zero), torch.where(valid, y, zero))
+    return torch.where(valid & torch.isfinite(res), res, x.new_full((), float("nan")))
 
 
-def _op_sub_torch(torch: TorchModule, x: TorchTensor, y: TorchTensor) -> TorchTensor:
-    valid = torch.isfinite(x) & torch.isfinite(y)
-    zero = x.new_zeros(())
-    nan_val = x.new_full((), float("nan"))
-    res = torch.where(valid, x, zero) - torch.where(valid, y, zero)
-    return torch.where(valid & torch.isfinite(res), res, nan_val)
-
-
-def _op_mul_torch(torch: TorchModule, x: TorchTensor, y: TorchTensor) -> TorchTensor:
-    valid = torch.isfinite(x) & torch.isfinite(y)
-    zero = x.new_zeros(())
-    nan_val = x.new_full((), float("nan"))
-    res = torch.where(valid, x, zero) * torch.where(valid, y, zero)
-    return torch.where(valid & torch.isfinite(res), res, nan_val)
+def _apply_unary_finite_torch(
+    torch: TorchModule,
+    x: TorchTensor,
+    fn: Callable[[TorchTensor], TorchTensor],
+) -> TorchTensor:
+    valid = torch.isfinite(x)
+    res = fn(torch.where(valid, x, x.new_zeros(())))
+    return torch.where(valid & torch.isfinite(res), res, x.new_full((), float("nan")))
 
 
 def _op_safe_div_torch(torch: TorchModule, x: TorchTensor, y: TorchTensor) -> TorchTensor:
     valid = torch.isfinite(x) & torch.isfinite(y) & (torch.abs(y) > EPS)
-    zero = x.new_zeros(())
-    one = x.new_ones(())
-    nan_val = x.new_full((), float("nan"))
-    res = torch.where(valid, x, zero) / torch.where(valid, y, one)
-    return torch.where(valid & torch.isfinite(res), res, nan_val)
-
-
-def _op_abs_torch(torch: TorchModule, x: TorchTensor) -> TorchTensor:
-    valid = torch.isfinite(x)
-    zero = x.new_zeros(())
-    nan_val = x.new_full((), float("nan"))
-    return torch.where(valid, torch.abs(torch.where(valid, x, zero)), nan_val)
-
-
-def _op_sign_torch(torch: TorchModule, x: TorchTensor) -> TorchTensor:
-    valid = torch.isfinite(x)
-    zero = x.new_zeros(())
-    nan_val = x.new_full((), float("nan"))
-    return torch.where(valid, torch.sign(torch.where(valid, x, zero)), nan_val)
+    res = torch.where(valid, x, x.new_zeros(())) / torch.where(valid, y, x.new_ones(()))
+    return torch.where(valid & torch.isfinite(res), res, x.new_full((), float("nan")))
 
 
 def _op_log1p_torch(torch: TorchModule, x: TorchTensor) -> TorchTensor:
-    valid = torch.isfinite(x)
-    zero = x.new_zeros(())
-    nan_val = x.new_full((), float("nan"))
-    safe_x = torch.where(valid, x, zero)
-    res = torch.sign(safe_x) * torch.log1p(torch.abs(safe_x))
-    return torch.where(valid & torch.isfinite(res), res, nan_val)
+    return _apply_unary_finite_torch(
+        torch, x, lambda sx: torch.sign(sx) * torch.log1p(torch.abs(sx))
+    )
 
 
 def _op_clip_torch(
@@ -408,10 +387,10 @@ def _op_clip_torch(
     upper: float,
 ) -> TorchTensor:
     valid = torch.isfinite(x)
-    lower_val = x.new_full((), lower)
-    nan_val = x.new_full((), float("nan"))
-    safe_x = torch.where(valid, x, lower_val)
-    return torch.where(valid, torch.clamp(safe_x, min=lower, max=upper), nan_val)
+    safe_x = torch.where(valid, x, x.new_full((), lower))
+    return torch.where(
+        valid, torch.clamp(safe_x, min=lower, max=upper), x.new_full((), float("nan"))
+    )
 
 
 _TorchOpHandler = Callable[[TorchModule, OpNode, tuple[TorchTensor, ...], TorchTensor], TorchTensor]
@@ -431,12 +410,12 @@ _TORCH_OP_HANDLERS: dict[str, _TorchOpHandler] = {
     "cs_rank": lambda t, _n, a, m: _op_cs_rank_torch(t, a[0], m),
     "cs_zscore": lambda t, _n, a, m: _op_cs_zscore_torch(t, a[0], m),
     "cs_demean": lambda t, _n, a, m: _op_cs_demean_torch(t, a[0], m),
-    "add": lambda t, _n, a, _m: _op_add_torch(t, a[0], a[1]),
-    "sub": lambda t, _n, a, _m: _op_sub_torch(t, a[0], a[1]),
-    "mul": lambda t, _n, a, _m: _op_mul_torch(t, a[0], a[1]),
+    "add": lambda t, _n, a, _m: _apply_binary_finite_torch(t, a[0], a[1], t.add),
+    "sub": lambda t, _n, a, _m: _apply_binary_finite_torch(t, a[0], a[1], t.sub),
+    "mul": lambda t, _n, a, _m: _apply_binary_finite_torch(t, a[0], a[1], t.mul),
     "safe_div": lambda t, _n, a, _m: _op_safe_div_torch(t, a[0], a[1]),
-    "abs": lambda t, _n, a, _m: _op_abs_torch(t, a[0]),
-    "sign": lambda t, _n, a, _m: _op_sign_torch(t, a[0]),
+    "abs": lambda t, _n, a, _m: _apply_unary_finite_torch(t, a[0], t.abs),
+    "sign": lambda t, _n, a, _m: _apply_unary_finite_torch(t, a[0], t.sign),
     "log1p": lambda t, _n, a, _m: _op_log1p_torch(t, a[0]),
     "clip": lambda t, n, a, _m: _op_clip_torch(
         t, a[0], n.get_float_param("lower"), n.get_float_param("upper")
@@ -444,37 +423,36 @@ _TORCH_OP_HANDLERS: dict[str, _TorchOpHandler] = {
 }
 
 
-def _eval_node_torch(
-    torch: TorchModule,
-    node: FactorNode,
-    field_tensors: dict[str, TorchTensor],
-    universe_mask: TorchTensor,
-    shape: tuple[int, int],
-    device: Any,
-    cache: dict[FactorNode, TorchTensor],
-) -> TorchTensor:
-    cached = cache.get(node)
+@dataclass(slots=True)
+class _TorchEvalContext:
+    torch: TorchModule
+    field_tensors: dict[str, TorchTensor]
+    universe_mask: TorchTensor
+    shape: tuple[int, int]
+    device: Any
+    cache: dict[FactorNode, TorchTensor]
+
+
+def _eval_node_torch(ctx: _TorchEvalContext, node: FactorNode) -> TorchTensor:
+    cached = ctx.cache.get(node)
     if cached is not None:
         return cached
 
+    torch = ctx.torch
     result: TorchTensor
     if isinstance(node, FieldNode):
-        raw = field_tensors[node.name]
-        nan_val = raw.new_full((), float("nan"))
-        result = torch.where(torch.isfinite(raw), raw, nan_val)
+        raw = ctx.field_tensors[node.name]
+        result = torch.where(torch.isfinite(raw), raw, raw.new_full((), float("nan")))
     elif isinstance(node, ConstNode):
-        result = torch.full(shape, node.value, dtype=torch.float64, device=device)
+        result = torch.full(ctx.shape, node.value, dtype=torch.float64, device=ctx.device)
     else:
         handler = _TORCH_OP_HANDLERS.get(node.op)
         if handler is None:
             raise FactorEvaluationError(f"Unsupported operator in CUDA evaluator: {node.op!r}")
-        arg_tensors = tuple(
-            _eval_node_torch(torch, arg, field_tensors, universe_mask, shape, device, cache)
-            for arg in node.args
-        )
-        result = handler(torch, node, arg_tensors, universe_mask)
+        arg_tensors = tuple(_eval_node_torch(ctx, arg) for arg in node.args)
+        result = handler(torch, node, arg_tensors, ctx.universe_mask)
 
-    cache[node] = result
+    ctx.cache[node] = result
     return result
 
 
@@ -483,7 +461,6 @@ def evaluate_factors_cuda(
     panel: FactorPanel,
     *,
     device: str = "cuda",
-    mask_output: bool = True,
 ) -> FloatArray:
     """Batch-evaluate K causal Factor ASTs in FP64 on PyTorch CUDA (or CPU device)."""
     torch = _require_torch()
@@ -522,23 +499,18 @@ def evaluate_factors_cuda(
             device=torch_device,
         )
         nan_val = torch.full((), float("nan"), dtype=torch.float64, device=torch_device)
-        cache: dict[FactorNode, TorchTensor] = {}
+        ctx = _TorchEvalContext(
+            torch=torch,
+            field_tensors=field_tensors,
+            universe_mask=mask_tensor,
+            shape=(t_len, n_syms),
+            device=torch_device,
+            cache={},
+        )
 
         for idx, node in enumerate(nodes):
-            raw_out = _eval_node_torch(
-                torch,
-                node,
-                field_tensors,
-                mask_tensor,
-                (t_len, n_syms),
-                torch_device,
-                cache,
-            )
-            final_tensor = (
-                torch.where(mask_tensor & torch.isfinite(raw_out), raw_out, nan_val)
-                if mask_output
-                else raw_out
-            )
+            raw_out = _eval_node_torch(ctx, node)
+            final_tensor = torch.where(mask_tensor & torch.isfinite(raw_out), raw_out, nan_val)
             out[idx] = np.asarray(final_tensor.detach().cpu().numpy(), dtype=np.float64)
 
     return out
@@ -549,9 +521,8 @@ def evaluate_factor_cuda(
     panel: FactorPanel,
     *,
     device: str = "cuda",
-    mask_output: bool = True,
 ) -> FloatArray:
     """Evaluate one causal Factor AST in FP64 on PyTorch CUDA (or CPU device)."""
-    batch = evaluate_factors_cuda((expr,), panel, device=device, mask_output=mask_output)
+    batch = evaluate_factors_cuda((expr,), panel, device=device)
     result: FloatArray = batch[0]
     return result

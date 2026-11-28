@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import numpy as np
 import numpy.typing as npt
@@ -35,13 +35,33 @@ def _ts_window_view(x: FloatArray, window: int) -> tuple[FloatArray, BoolArray]:
     return safe_win, all_valid
 
 
+def _ts_dispersion_tolerance(safe_win: FloatArray) -> tuple[BoolArray, FloatArray]:
+    """Scale-relative constant-window mask and dispersion tolerance immune to FP64 mean noise."""
+    win_max = safe_win.max(axis=-1)
+    win_min = safe_win.min(axis=-1)
+    tol: FloatArray = EPS * np.maximum(1.0, np.abs(safe_win).max(axis=-1))
+    is_const: BoolArray = (win_max - win_min) <= tol
+    return is_const, tol
+
+
+def _ts_mean_std(
+    safe_win: FloatArray, window: int
+) -> tuple[FloatArray, FloatArray, BoolArray, FloatArray]:
+    mean: FloatArray = safe_win.mean(axis=-1)
+    diff = safe_win - mean[..., None]
+    var = (diff * diff).sum(axis=-1) / float(window - 1)
+    is_const, tol = _ts_dispersion_tolerance(safe_win)
+    raw_std = np.sqrt(np.maximum(var, 0.0))
+    std: FloatArray = np.where(is_const, 0.0, raw_std)
+    return mean, std, is_const, tol
+
+
 def _op_ts_mean(x: FloatArray, window: int) -> FloatArray:
     out = np.full(x.shape, np.nan, dtype=np.float64)
     if x.shape[0] < window:
         return out
     safe_win, all_valid = _ts_window_view(x, window)
-    mean = safe_win.mean(axis=-1)
-    out[window - 1 :] = np.where(all_valid, mean, np.nan)
+    out[window - 1 :] = np.where(all_valid, safe_win.mean(axis=-1), np.nan)
     return out
 
 
@@ -50,10 +70,7 @@ def _op_ts_std(x: FloatArray, window: int) -> FloatArray:
     if x.shape[0] < window:
         return out
     safe_win, all_valid = _ts_window_view(x, window)
-    mean = safe_win.mean(axis=-1, keepdims=True)
-    diff = safe_win - mean
-    var = (diff * diff).sum(axis=-1) / float(window - 1)
-    std = np.sqrt(np.maximum(var, 0.0))
+    _mean, std, _is_const, _tol = _ts_mean_std(safe_win, window)
     out[window - 1 :] = np.where(all_valid, std, np.nan)
     return out
 
@@ -63,14 +80,11 @@ def _op_ts_zscore(x: FloatArray, window: int) -> FloatArray:
     if x.shape[0] < window:
         return out
     safe_win, all_valid = _ts_window_view(x, window)
-    mean = safe_win.mean(axis=-1, keepdims=True)
-    diff = safe_win - mean
-    var = (diff * diff).sum(axis=-1) / float(window - 1)
-    std = np.sqrt(np.maximum(var, 0.0))
+    mean, std, is_const, tol = _ts_mean_std(safe_win, window)
     curr = safe_win[..., -1]
-    has_std = std > EPS
+    has_std = (~is_const) & (std > tol)
     safe_std = np.where(has_std, std, 1.0)
-    z = np.where(has_std, (curr - mean[..., 0]) / safe_std, 0.0)
+    z = np.where(has_std, (curr - mean) / safe_std, 0.0)
     out[window - 1 :] = np.where(all_valid, z, np.nan)
     return out
 
@@ -154,13 +168,12 @@ def _op_ts_corr(x: FloatArray, y: FloatArray, window: int) -> FloatArray:
     sx = np.where(all_valid[..., None], win_x, 0.0)
     sy = np.where(all_valid[..., None], win_y, 0.0)
 
-    dx = sx - sx.mean(axis=-1, keepdims=True)
-    dy = sy - sy.mean(axis=-1, keepdims=True)
-    inv_dof = 1.0 / float(window - 1)
-    std_x = np.sqrt(np.maximum((dx * dx).sum(axis=-1) * inv_dof, 0.0))
-    std_y = np.sqrt(np.maximum((dy * dy).sum(axis=-1) * inv_dof, 0.0))
+    mean_x, std_x, is_const_x, tol_x = _ts_mean_std(sx, window)
+    mean_y, std_y, is_const_y, tol_y = _ts_mean_std(sy, window)
+    dx = sx - mean_x[..., None]
+    dy = sy - mean_y[..., None]
 
-    valid_corr = all_valid & (std_x > EPS) & (std_y > EPS)
+    valid_corr = all_valid & (~is_const_x) & (~is_const_y) & (std_x > tol_x) & (std_y > tol_y)
     denom = np.where(valid_corr, float(window - 1) * std_x * std_y, 1.0)
     corr = np.clip((dx * dy).sum(axis=-1) / denom, -1.0, 1.0)
     out[window - 1 :] = np.where(valid_corr, corr, np.nan)
@@ -172,12 +185,13 @@ def _op_ts_skew(x: FloatArray, window: int) -> FloatArray:
     if x.shape[0] < window:
         return out
     safe_win, all_valid = _ts_window_view(x, window)
+    is_const, tol = _ts_dispersion_tolerance(safe_win)
     dx = safe_win - safe_win.mean(axis=-1, keepdims=True)
     m2 = (dx * dx).mean(axis=-1)
     m3 = (dx * dx * dx).mean(axis=-1)
     std_pop = np.sqrt(np.maximum(m2, 0.0))
     adj = math.sqrt(float(window * (window - 1))) / float(window - 2)
-    has_var = std_pop > EPS
+    has_var = (~is_const) & (std_pop > tol)
     denom = np.where(has_var, std_pop * std_pop * std_pop, 1.0)
     skew = np.where(has_var, adj * (m3 / denom), 0.0)
     out[window - 1 :] = np.where(all_valid & np.isfinite(skew), skew, np.nan)
@@ -217,75 +231,68 @@ def _op_cs_rank(x: FloatArray, universe_mask: BoolArray) -> FloatArray:
     return out
 
 
-def _op_cs_demean(x: FloatArray, universe_mask: BoolArray) -> FloatArray:
+def _cs_valid_mean(
+    x: FloatArray,
+    universe_mask: BoolArray,
+) -> tuple[BoolArray, npt.NDArray[np.intp], BoolArray, FloatArray, FloatArray]:
     valid = universe_mask & np.isfinite(x)
     n_valid = valid.sum(axis=1, keepdims=True)
     row_ok = n_valid >= 2
     safe_x = np.where(valid, x, 0.0)
     denom = np.where(row_ok, n_valid, 1).astype(np.float64)
-    mean = safe_x.sum(axis=1, keepdims=True) / denom
+    mean: FloatArray = safe_x.sum(axis=1, keepdims=True) / denom
+    return valid, n_valid, row_ok, safe_x, mean
+
+
+def _op_cs_demean(x: FloatArray, universe_mask: BoolArray) -> FloatArray:
+    valid, _n_valid, row_ok, safe_x, mean = _cs_valid_mean(x, universe_mask)
     return np.where(valid & row_ok, safe_x - mean, np.nan)
 
 
 def _op_cs_zscore(x: FloatArray, universe_mask: BoolArray) -> FloatArray:
-    valid = universe_mask & np.isfinite(x)
-    n_valid = valid.sum(axis=1, keepdims=True)
-    row_ok = n_valid >= 2
-    safe_x = np.where(valid, x, 0.0)
-    denom_n = np.where(row_ok, n_valid, 1).astype(np.float64)
-    mean = safe_x.sum(axis=1, keepdims=True) / denom_n
+    valid, n_valid, row_ok, safe_x, mean = _cs_valid_mean(x, universe_mask)
     diff = np.where(valid, safe_x - mean, 0.0)
     denom_dof = np.where(row_ok, n_valid - 1, 1).astype(np.float64)
     var = (diff * diff).sum(axis=1, keepdims=True) / denom_dof
     std = np.sqrt(np.maximum(var, 0.0))
-    has_std = std > EPS
+
+    row_max = np.where(valid, x, -np.inf).max(axis=1, keepdims=True)
+    row_min = np.where(valid, x, np.inf).min(axis=1, keepdims=True)
+    row_max_abs = np.where(valid, np.abs(safe_x), 0.0).max(axis=1, keepdims=True)
+    tol = EPS * np.maximum(1.0, row_max_abs)
+    is_const = row_ok & ((row_max - row_min) <= tol)
+
+    has_std = row_ok & (~is_const) & (std > tol)
     safe_std = np.where(has_std, std, 1.0)
     z = np.where(has_std, (safe_x - mean) / safe_std, 0.0)
     return np.where(valid & row_ok, z, np.nan)
 
 
-def _op_add(x: FloatArray, y: FloatArray) -> FloatArray:
+def _apply_binary_finite(
+    x: FloatArray,
+    y: FloatArray,
+    fn: Callable[[FloatArray, FloatArray], FloatArray],
+) -> FloatArray:
     valid = np.isfinite(x) & np.isfinite(y)
-    res = np.where(valid, x, 0.0) + np.where(valid, y, 0.0)
+    res = fn(np.where(valid, x, 0.0), np.where(valid, y, 0.0))
     return np.where(valid & np.isfinite(res), res, np.nan)
 
 
-def _op_sub(x: FloatArray, y: FloatArray) -> FloatArray:
-    valid = np.isfinite(x) & np.isfinite(y)
-    res = np.where(valid, x, 0.0) - np.where(valid, y, 0.0)
-    return np.where(valid & np.isfinite(res), res, np.nan)
-
-
-def _op_mul(x: FloatArray, y: FloatArray) -> FloatArray:
-    valid = np.isfinite(x) & np.isfinite(y)
-    res = np.where(valid, x, 0.0) * np.where(valid, y, 0.0)
+def _apply_unary_finite(x: FloatArray, fn: Callable[[FloatArray], FloatArray]) -> FloatArray:
+    valid = np.isfinite(x)
+    res = fn(np.where(valid, x, 0.0))
     return np.where(valid & np.isfinite(res), res, np.nan)
 
 
 def _op_safe_div(x: FloatArray, y: FloatArray) -> FloatArray:
     valid = np.isfinite(x) & np.isfinite(y) & (np.abs(y) > EPS)
-    safe_x = np.where(valid, x, 0.0)
-    safe_y = np.where(valid, y, 1.0)
-    res = safe_x / safe_y
+    res = np.where(valid, x, 0.0) / np.where(valid, y, 1.0)
     return np.where(valid & np.isfinite(res), res, np.nan)
-
-
-def _op_abs(x: FloatArray) -> FloatArray:
-    valid = np.isfinite(x)
-    return np.where(valid, np.abs(np.where(valid, x, 0.0)), np.nan)
-
-
-def _op_sign(x: FloatArray) -> FloatArray:
-    valid = np.isfinite(x)
-    return np.where(valid, np.sign(np.where(valid, x, 0.0)), np.nan)
 
 
 def _op_log1p(x: FloatArray) -> FloatArray:
     """Signed log1p: sign(x) * ln(1 + |x|); coincides with ln(1 + x) for x >= 0."""
-    valid = np.isfinite(x)
-    safe_x = np.where(valid, x, 0.0)
-    res = np.sign(safe_x) * np.log1p(np.abs(safe_x))
-    return np.where(valid & np.isfinite(res), res, np.nan)
+    return _apply_unary_finite(x, lambda sx: np.sign(sx) * np.log1p(np.abs(sx)))
 
 
 def _op_clip(x: FloatArray, lower: float, upper: float) -> FloatArray:
@@ -294,53 +301,30 @@ def _op_clip(x: FloatArray, lower: float, upper: float) -> FloatArray:
     return np.where(valid, np.clip(safe_x, lower, upper), np.nan)
 
 
-def _apply_op_cpu(
-    node: OpNode,
-    args: tuple[FloatArray, ...],
-    universe_mask: BoolArray,
-) -> FloatArray:
-    op = node.op
-    if op == "ts_mean":
-        return _op_ts_mean(args[0], node.get_int_param("window"))
-    if op == "ts_std":
-        return _op_ts_std(args[0], node.get_int_param("window"))
-    if op == "ts_zscore":
-        return _op_ts_zscore(args[0], node.get_int_param("window"))
-    if op == "ts_delta":
-        return _op_ts_delta(args[0], node.get_int_param("window"))
-    if op == "ts_pct_change":
-        return _op_ts_pct_change(args[0], node.get_int_param("window"))
-    if op == "ts_rank":
-        return _op_ts_rank(args[0], node.get_int_param("window"))
-    if op == "ts_ema":
-        return _op_ts_ema(args[0], node.get_int_param("window"))
-    if op == "ts_corr":
-        return _op_ts_corr(args[0], args[1], node.get_int_param("window"))
-    if op == "ts_skew":
-        return _op_ts_skew(args[0], node.get_int_param("window"))
-    if op == "cs_rank":
-        return _op_cs_rank(args[0], universe_mask)
-    if op == "cs_zscore":
-        return _op_cs_zscore(args[0], universe_mask)
-    if op == "cs_demean":
-        return _op_cs_demean(args[0], universe_mask)
-    if op == "add":
-        return _op_add(args[0], args[1])
-    if op == "sub":
-        return _op_sub(args[0], args[1])
-    if op == "mul":
-        return _op_mul(args[0], args[1])
-    if op == "safe_div":
-        return _op_safe_div(args[0], args[1])
-    if op == "abs":
-        return _op_abs(args[0])
-    if op == "sign":
-        return _op_sign(args[0])
-    if op == "log1p":
-        return _op_log1p(args[0])
-    if op == "clip":
-        return _op_clip(args[0], node.get_float_param("lower"), node.get_float_param("upper"))
-    raise FactorEvaluationError(f"Unsupported operator in CPU evaluator: {op!r}")
+_CpuOpHandler = Callable[[OpNode, tuple[FloatArray, ...], BoolArray], FloatArray]
+
+_CPU_OP_HANDLERS: dict[str, _CpuOpHandler] = {
+    "ts_mean": lambda n, a, _m: _op_ts_mean(a[0], n.get_int_param("window")),
+    "ts_std": lambda n, a, _m: _op_ts_std(a[0], n.get_int_param("window")),
+    "ts_zscore": lambda n, a, _m: _op_ts_zscore(a[0], n.get_int_param("window")),
+    "ts_delta": lambda n, a, _m: _op_ts_delta(a[0], n.get_int_param("window")),
+    "ts_pct_change": lambda n, a, _m: _op_ts_pct_change(a[0], n.get_int_param("window")),
+    "ts_rank": lambda n, a, _m: _op_ts_rank(a[0], n.get_int_param("window")),
+    "ts_ema": lambda n, a, _m: _op_ts_ema(a[0], n.get_int_param("window")),
+    "ts_corr": lambda n, a, _m: _op_ts_corr(a[0], a[1], n.get_int_param("window")),
+    "ts_skew": lambda n, a, _m: _op_ts_skew(a[0], n.get_int_param("window")),
+    "cs_rank": lambda _n, a, m: _op_cs_rank(a[0], m),
+    "cs_zscore": lambda _n, a, m: _op_cs_zscore(a[0], m),
+    "cs_demean": lambda _n, a, m: _op_cs_demean(a[0], m),
+    "add": lambda _n, a, _m: _apply_binary_finite(a[0], a[1], np.add),
+    "sub": lambda _n, a, _m: _apply_binary_finite(a[0], a[1], np.subtract),
+    "mul": lambda _n, a, _m: _apply_binary_finite(a[0], a[1], np.multiply),
+    "safe_div": lambda _n, a, _m: _op_safe_div(a[0], a[1]),
+    "abs": lambda _n, a, _m: _apply_unary_finite(a[0], np.abs),
+    "sign": lambda _n, a, _m: _apply_unary_finite(a[0], np.sign),
+    "log1p": lambda _n, a, _m: _op_log1p(a[0]),
+    "clip": lambda n, a, _m: _op_clip(a[0], n.get_float_param("lower"), n.get_float_param("upper")),
+}
 
 
 def _eval_node_cpu(
@@ -358,8 +342,11 @@ def _eval_node_cpu(
     elif isinstance(node, ConstNode):
         result = np.full(panel.shape, node.value, dtype=np.float64)
     else:
+        handler = _CPU_OP_HANDLERS.get(node.op)
+        if handler is None:
+            raise FactorEvaluationError(f"Unsupported operator in CPU evaluator: {node.op!r}")
         arg_arrays = tuple(_eval_node_cpu(arg, panel, cache) for arg in node.args)
-        result = _apply_op_cpu(node, arg_arrays, panel.universe_mask)
+        result = handler(node, arg_arrays, panel.universe_mask)
 
     cache[node] = result
     return result
@@ -369,25 +356,16 @@ def _coerce_node(expr: FactorNode | str) -> FactorNode:
     return parse_factor(expr) if isinstance(expr, str) else expr
 
 
-def evaluate_factor_cpu(
-    expr: FactorNode | str,
-    panel: FactorPanel,
-    *,
-    mask_output: bool = True,
-) -> FloatArray:
-    """Evaluate one causal Factor AST on a pure-CPU NumPy FP64 panel."""
+def evaluate_factor_cpu(expr: FactorNode | str, panel: FactorPanel) -> FloatArray:
+    """Evaluate one causal Factor AST on a pure-CPU NumPy FP64 panel (Universe-masked)."""
     node = _coerce_node(expr)
     raw = _eval_node_cpu(node, panel, {})
-    if mask_output:
-        return np.where(panel.universe_mask & np.isfinite(raw), raw, np.nan)
-    return np.array(raw, dtype=np.float64, copy=True)
+    return np.where(panel.universe_mask & np.isfinite(raw), raw, np.nan)
 
 
 def evaluate_factors_cpu(
     exprs: Sequence[FactorNode | str],
     panel: FactorPanel,
-    *,
-    mask_output: bool = True,
 ) -> FloatArray:
     """Batch-evaluate K causal Factor ASTs on CPU with shared subexpression memoization."""
     t_len, n_syms = panel.shape
@@ -398,19 +376,14 @@ def evaluate_factors_cpu(
     out = np.empty((len(nodes), t_len, n_syms), dtype=np.float64)
     for idx, node in enumerate(nodes):
         raw = _eval_node_cpu(node, panel, cache)
-        if mask_output:
-            out[idx] = np.where(panel.universe_mask & np.isfinite(raw), raw, np.nan)
-        else:
-            out[idx] = raw
+        out[idx] = np.where(panel.universe_mask & np.isfinite(raw), raw, np.nan)
     return out
 
 
 def evaluate_factor_catalog(
     specs: Sequence[FactorSpec],
     panel: FactorPanel,
-    *,
-    mask_output: bool = True,
 ) -> dict[str, FloatArray]:
     """Evaluate a sequence of named FactorSpecs on CPU and return `{name: [T, N]}`."""
-    batch = evaluate_factors_cpu([spec.expr for spec in specs], panel, mask_output=mask_output)
+    batch = evaluate_factors_cpu([spec.expr for spec in specs], panel)
     return {spec.name: batch[idx] for idx, spec in enumerate(specs)}

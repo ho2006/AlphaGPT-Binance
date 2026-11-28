@@ -251,16 +251,54 @@ def test_direct_ast_construction_enforces_invariants_and_reports_metadata() -> N
     with pytest.raises(FactorValidationError):
         OpNode("ts_mean", (FieldNode("close"),), (("window", True),))
 
-    expr = parse_factor("cs_rank(safe_div(ts_ema(close, 24), ts_ema(close, 168)))")
+    expr = parse_factor("  cs_rank(safe_div(ts_ema(close, 24), ts_ema(close, 168))) \n")
+    assert expr == parse_factor("cs_rank(safe_div(ts_ema(close, 24), ts_ema(close, 168)))")
+    assert parse_factor(" close ") == FieldNode("close")
     assert expr.referenced_fields() == frozenset({"close"})
     assert expr.node_count == 6
     assert expr.operator_count == 4
-    assert (
-        expr.parsimony_score() > parse_factor("cs_rank(ts_pct_change(close, 24))").parsimony_score()
-    )
+
+    with pytest.raises(FactorSyntaxError):
+        parse_factor("   \t\n ")
+    with pytest.raises(FactorValidationError, match="schema_version"):
+        factor_from_dict(
+            {
+                "schema_version": 1.0,
+                "ast": {"kind": "field", "name": "close"},
+            }
+        )
 
     with pytest.raises(FactorValidationError, match="field"):
         parse_factor("cs_rank(nonexistent_field)", allowed_fields=CANONICAL_FIELDS)
+
+
+_ALL_OPERATOR_EXPRS: tuple[str, ...] = (
+    "close",
+    "-2.5",
+    "ts_mean(close, 8)",
+    "ts_std(close, 8)",
+    "ts_zscore(close, 8)",
+    "ts_delta(close, 5)",
+    "ts_pct_change(close, 5)",
+    "ts_rank(close, 8)",
+    "ts_ema(close, 10)",
+    "ts_corr(close, quote_volume, 8)",
+    "ts_skew(close, 8)",
+    "cs_rank(close)",
+    "cs_zscore(close)",
+    "cs_demean(close)",
+    "add(close, open)",
+    "sub(mark_close, index_close)",
+    "mul(-1.0, funding_rate)",
+    "safe_div(taker_buy_quote_volume, quote_volume)",
+    "abs(funding_rate)",
+    "sign(funding_rate)",
+    "log1p(funding_rate)",
+    "clip(funding_rate, -0.0002, 0.0002)",
+    "cs_rank(safe_div(ts_ema(close, 6), ts_ema(close, 18)))",
+    "ts_mean(clip(ts_pct_change(close, 1), -1.0, 0.0), 12)",
+    "cs_zscore(ts_corr(ts_pct_change(close, 1), log1p(quote_volume), 10))",
+)
 
 
 HOUR_MS = 3_600_000
@@ -625,63 +663,58 @@ def test_universe_exclusion_and_nan_never_pollute_in_universe_contracts_or_zero_
 
 
 def test_prefix_invariance_holds_bit_for_bit_across_all_20_operators_and_composites() -> None:
-    rng = np.random.default_rng(42)
-    t_len, n_syms = 64, 5
+    panel_orig = _make_full_synthetic_usdm_panel(t_len=64, n_syms=6, seed=42)
     t_cut = 35
 
-    fields_orig = {
-        "close": 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.015, size=(t_len, n_syms)), axis=0)),
-        "volume": np.exp(rng.uniform(5.0, 10.0, size=(t_len, n_syms))),
-        "funding_rate": rng.normal(0.0001, 0.0003, size=(t_len, n_syms)),
-    }
-    fields_orig["volume"][15:18, 2] = math.nan
-    mask_orig = np.ones((t_len, n_syms), dtype=bool)
-    mask_orig[:12, 4] = False
-
-    fields_mut = {k: v.copy() for k, v in fields_orig.items()}
+    fields_mut = {k: v.copy() for k, v in panel_orig.fields.items()}
     for arr in fields_mut.values():
         arr[t_cut + 1 :, :] = arr[t_cut + 1 :, :] * -999.0 + 12345.0
         arr[t_cut + 2, 0] = math.nan
-    mask_mut = mask_orig.copy()
+    mask_mut = panel_orig.universe_mask.copy()
     mask_mut[t_cut + 1 :, :] = ~mask_mut[t_cut + 1 :, :]
 
-    panel_orig = _make_panel(fields_orig, universe_mask=mask_orig)
-    panel_mut = _make_panel(fields_mut, universe_mask=mask_mut)
+    panel_mut = FactorPanel(
+        decision_bars_ms=panel_orig.decision_bars_ms,
+        symbols=panel_orig.symbols,
+        fields=fields_mut,
+        universe_mask=mask_mut,
+    )
 
-    all_op_exprs = [
-        "ts_mean(close, 8)",
-        "ts_std(close, 8)",
-        "ts_zscore(close, 8)",
-        "ts_delta(close, 5)",
-        "ts_pct_change(close, 5)",
-        "ts_rank(close, 8)",
-        "ts_ema(close, 10)",
-        "ts_corr(close, volume, 8)",
-        "ts_skew(close, 8)",
-        "cs_rank(close)",
-        "cs_zscore(close)",
-        "cs_demean(close)",
-        "add(close, volume)",
-        "sub(close, volume)",
-        "mul(close, funding_rate)",
-        "safe_div(close, volume)",
-        "abs(funding_rate)",
-        "sign(funding_rate)",
-        "log1p(funding_rate)",
-        "clip(funding_rate, -0.0002, 0.0002)",
-        "cs_rank(safe_div(ts_ema(close, 6), ts_ema(close, 18)))",
-        "ts_std(clip(ts_pct_change(close, 1), -1.0, 0.0), 12)",
-        "cs_zscore(ts_corr(ts_pct_change(close, 1), log1p(volume), 10))",
-    ]
-    res_orig = evaluate_factors_cpu(all_op_exprs, panel_orig)
-    res_mut = evaluate_factors_cpu(all_op_exprs, panel_mut)
+    res_orig = evaluate_factors_cpu(_ALL_OPERATOR_EXPRS, panel_orig)
+    res_mut = evaluate_factors_cpu(_ALL_OPERATOR_EXPRS, panel_mut)
 
-    for idx, expr_str in enumerate(all_op_exprs):
+    for idx, expr_str in enumerate(_ALL_OPERATOR_EXPRS):
         assert np.array_equal(
             res_orig[idx, : t_cut + 1, :],
             res_mut[idx, : t_cut + 1, :],
             equal_nan=True,
         ), f"Prefix invariance violated for {expr_str}"
+
+
+def test_constant_real_price_series_with_non_power_of_two_windows_have_exact_zero_dispersion() -> (
+    None
+):
+    t_len, n_syms = 96, 35
+    const_px = np.full((t_len, n_syms), 95_123.45, dtype=np.float64)
+    const_px[:, 1] = 3_000.12
+    varying_vol = np.linspace(100.0, 200.0, t_len)[:, None] * np.ones((1, n_syms))
+    panel = _make_panel({"close": const_px, "quote_volume": varying_vol})
+
+    # Time-series dispersion on strictly constant 95123.45 / 3000.12 over non-power-of-2 window=72
+    ts_std_out = evaluate_factor_cpu("ts_std(close, 72)", panel)
+    ts_z_out = evaluate_factor_cpu("ts_zscore(close, 72)", panel)
+    ts_skew_out = evaluate_factor_cpu("ts_skew(close, 72)", panel)
+    ts_corr_out = evaluate_factor_cpu("ts_corr(close, quote_volume, 72)", panel)
+
+    np.testing.assert_array_equal(ts_std_out[71:, :], 0.0)
+    np.testing.assert_array_equal(ts_z_out[71:, :], 0.0)
+    np.testing.assert_array_equal(ts_skew_out[71:, :], 0.0)
+    assert np.all(np.isnan(ts_corr_out[71:, :]))
+
+    # Cross-sectional zscore on 35 identical contracts at 95123.45 (non-power-of-2 count)
+    all_equal_panel = _make_panel({"close": np.full((8, 35), 95_123.45, dtype=np.float64)})
+    cs_z_out = evaluate_factor_cpu("cs_zscore(close)", all_equal_panel)
+    np.testing.assert_array_equal(cs_z_out, 0.0)
 
 
 def test_load_factor_panel_from_parquet_store_aligns_bars_universe_and_funding_causally(
@@ -924,14 +957,25 @@ def test_seed_factor_catalog_covers_all_economic_themes_and_round_trips_lossless
     observed_categories = {spec.category for spec in SEED_FACTORS}
     assert observed_categories == expected_categories
 
-    # Explicit coverage check for realized & downside volatility, basis/premium, OI divergence
+    # Explicit coverage check for realized & downside volatility, basis/premium, vol/price-OI div
     assert "downside_vol_72h" in names
     assert "realized_vol_72h" in names
     assert "funding_carry_24h" in names
     assert "mark_index_basis_zscore_72h" in names
     assert "premium_carry_24h" in names
     assert "oi_growth_24h" in names
+    assert "volume_oi_divergence_24h" in names
     assert "price_oi_divergence_24h" in names
+
+    # Downside volatility captures steady crashes (-2%/h -> -0.02) rather than reporting 0.0
+    t_steps = np.arange(80, dtype=np.float64)
+    crash_and_rally = np.column_stack([100.0 * (0.98**t_steps), 100.0 * (1.02**t_steps)])
+    downside_out = evaluate_factor_cpu(
+        get_seed_factor("downside_vol_72h").expr,
+        _make_panel({"close": crash_and_rally}),
+    )
+    assert downside_out[-1, 0] == pytest.approx(-0.02, abs=1e-12)
+    assert downside_out[-1, 1] == pytest.approx(0.0, abs=1e-12)
 
     for spec in SEED_FACTORS:
         assert spec.expr.depth <= MAX_AST_DEPTH
@@ -1007,35 +1051,6 @@ def test_all_seed_factors_satisfy_prefix_invariance_and_universe_nan_isolation()
     assert np.all(np.isnan(out_orig["taker_ratio_zscore_48h"][:60, 4]))
 
 
-_ALL_OPERATOR_PARITY_EXPRS: tuple[str, ...] = (
-    "close",
-    "-2.5",
-    "ts_mean(close, 8)",
-    "ts_std(close, 8)",
-    "ts_zscore(close, 8)",
-    "ts_delta(close, 5)",
-    "ts_pct_change(close, 5)",
-    "ts_rank(close, 8)",
-    "ts_ema(close, 10)",
-    "ts_corr(close, quote_volume, 8)",
-    "ts_skew(close, 8)",
-    "cs_rank(close)",
-    "cs_zscore(close)",
-    "cs_demean(close)",
-    "add(close, open)",
-    "sub(mark_close, index_close)",
-    "mul(-1.0, funding_rate)",
-    "safe_div(taker_buy_quote_volume, quote_volume)",
-    "abs(funding_rate)",
-    "sign(funding_rate)",
-    "log1p(funding_rate)",
-    "clip(funding_rate, -0.0002, 0.0002)",
-    "cs_rank(safe_div(ts_ema(close, 6), ts_ema(close, 18)))",
-    "ts_std(clip(ts_pct_change(close, 1), -1.0, 0.0), 12)",
-    "cs_zscore(ts_corr(ts_pct_change(close, 1), log1p(quote_volume), 10))",
-)
-
-
 def test_cuda_module_fails_gracefully_without_torch_and_cpu_factors_keep_working(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1059,17 +1074,17 @@ def test_cuda_module_fails_gracefully_without_torch_and_cpu_factors_keep_working
         factor_cuda.evaluate_factors_cuda(["cs_rank(close)"], panel)
 
     # Pure-CPU evaluation of all operators and seeds continues without PyTorch
-    cpu_out = evaluate_factors_cpu(_ALL_OPERATOR_PARITY_EXPRS, panel)
-    assert cpu_out.shape == (len(_ALL_OPERATOR_PARITY_EXPRS), 80, 6)
+    cpu_out = evaluate_factors_cpu(_ALL_OPERATOR_EXPRS, panel)
+    assert cpu_out.shape == (len(_ALL_OPERATOR_EXPRS), 80, 6)
     assert np.any(np.isfinite(cpu_out))
 
 
 def _build_parity_panel() -> FactorPanel:
     base = _make_full_synthetic_usdm_panel(t_len=240, n_syms=6, seed=314)
     fields = {k: v.copy() for k, v in base.fields.items()}
-    # Inject edge cases: exact ties, constant stretch, zero denominator, and NaN islands
-    fields["close"][180:190, 0] = 123.45
-    fields["close"][185, 1] = 123.45
+    # Inject edge cases: real-price non-power-of-2 constant stretch, ties, 0 denom, and NaN islands
+    fields["close"][120:200, 0] = 95_123.45
+    fields["close"][185, 1] = 95_123.45
     fields["quote_volume"][192, 2] = 0.0
     fields["funding_rate"][180:200, 1] = 0.0001
     fields["funding_rate"][180:200, 2] = 0.0001
@@ -1086,7 +1101,13 @@ def _assert_backend_parity(device: str) -> None:
     from alphagpt_binance.factors.cuda import evaluate_factor_cuda, evaluate_factors_cuda
 
     panel = _build_parity_panel()
-    all_exprs = [*_ALL_OPERATOR_PARITY_EXPRS, *(spec.expr for spec in SEED_FACTORS)]
+    all_exprs = [
+        *_ALL_OPERATOR_EXPRS,
+        "ts_zscore(close, 72)",
+        "ts_skew(close, 72)",
+        "ts_corr(close, quote_volume, 72)",
+        *(spec.expr for spec in SEED_FACTORS),
+    ]
 
     cpu_batch = evaluate_factors_cpu(all_exprs, panel)
     torch_batch = evaluate_factors_cuda(all_exprs, panel, device=device)

@@ -33,18 +33,18 @@ CANONICAL_FIELDS: frozenset[str] = frozenset(
 )
 
 OperatorCategory = Literal["ts", "cs", "elementwise"]
+ParamKind = Literal["int", "float"]
 
 _IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 _TOKEN_RE = re.compile(
     r"""
-    \s*(?:
-        (?P<LPAREN>\() |
-        (?P<RPAREN>\)) |
-        (?P<COMMA>,) |
-        (?P<NUMBER>[+-]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?) |
-        (?P<IDENT>[a-zA-Z_][a-zA-Z0-9_]*) |
-        (?P<MISMATCH>.)
-    )
+    (?P<WS>\s+) |
+    (?P<LPAREN>\() |
+    (?P<RPAREN>\)) |
+    (?P<COMMA>,) |
+    (?P<NUMBER>[+-]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?) |
+    (?P<IDENT>[a-zA-Z_][a-zA-Z0-9_]*) |
+    (?P<MISMATCH>.)
     """,
     re.VERBOSE,
 )
@@ -78,21 +78,28 @@ class OperatorSpec:
     name: str
     category: OperatorCategory
     arity: int
-    param_names: tuple[str, ...] = ()
+    param_specs: tuple[tuple[str, ParamKind], ...] = ()
     min_window: int | None = None
 
+    @property
+    def param_names(self) -> tuple[str, ...]:
+        return tuple(name for name, _kind in self.param_specs)
+
+
+_WINDOW_PARAM: tuple[tuple[str, ParamKind], ...] = (("window", "int"),)
+_CLIP_PARAMS: tuple[tuple[str, ParamKind], ...] = (("lower", "float"), ("upper", "float"))
 
 _OPERATOR_LIST: tuple[OperatorSpec, ...] = (
     # Strictly causal time-series operators (9)
-    OperatorSpec("ts_mean", "ts", 1, ("window",), min_window=1),
-    OperatorSpec("ts_std", "ts", 1, ("window",), min_window=2),
-    OperatorSpec("ts_zscore", "ts", 1, ("window",), min_window=2),
-    OperatorSpec("ts_delta", "ts", 1, ("window",), min_window=1),
-    OperatorSpec("ts_pct_change", "ts", 1, ("window",), min_window=1),
-    OperatorSpec("ts_rank", "ts", 1, ("window",), min_window=2),
-    OperatorSpec("ts_ema", "ts", 1, ("window",), min_window=1),
-    OperatorSpec("ts_corr", "ts", 2, ("window",), min_window=2),
-    OperatorSpec("ts_skew", "ts", 1, ("window",), min_window=3),
+    OperatorSpec("ts_mean", "ts", 1, _WINDOW_PARAM, min_window=1),
+    OperatorSpec("ts_std", "ts", 1, _WINDOW_PARAM, min_window=2),
+    OperatorSpec("ts_zscore", "ts", 1, _WINDOW_PARAM, min_window=2),
+    OperatorSpec("ts_delta", "ts", 1, _WINDOW_PARAM, min_window=1),
+    OperatorSpec("ts_pct_change", "ts", 1, _WINDOW_PARAM, min_window=1),
+    OperatorSpec("ts_rank", "ts", 1, _WINDOW_PARAM, min_window=2),
+    OperatorSpec("ts_ema", "ts", 1, _WINDOW_PARAM, min_window=1),
+    OperatorSpec("ts_corr", "ts", 2, _WINDOW_PARAM, min_window=2),
+    OperatorSpec("ts_skew", "ts", 1, _WINDOW_PARAM, min_window=3),
     # Universe-masked cross-sectional operators (3)
     OperatorSpec("cs_rank", "cs", 1),
     OperatorSpec("cs_zscore", "cs", 1),
@@ -105,21 +112,19 @@ _OPERATOR_LIST: tuple[OperatorSpec, ...] = (
     OperatorSpec("abs", "elementwise", 1),
     OperatorSpec("sign", "elementwise", 1),
     OperatorSpec("log1p", "elementwise", 1),
-    OperatorSpec("clip", "elementwise", 1, ("lower", "upper")),
+    OperatorSpec("clip", "elementwise", 1, _CLIP_PARAMS),
 )
 
 OPERATOR_SPECS: Mapping[str, OperatorSpec] = {spec.name: spec for spec in _OPERATOR_LIST}
 
 
-def _normalize_float(value: int | float, *, context: str) -> float:
+def _normalize_float(value: Any, *, context: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise FactorValidationError(f"{context} must be a finite number, got {value!r}")
     out = float(value)
     if not math.isfinite(out):
         raise FactorValidationError(f"{context} must be finite, got {value!r}")
-    if out == 0.0:
-        return 0.0
-    return out
+    return 0.0 if out == 0.0 else out
 
 
 def _normalize_int(value: Any, *, context: str, min_value: int) -> int:
@@ -163,18 +168,6 @@ class FieldNode:
     def referenced_fields(self) -> frozenset[str]:
         return frozenset({self.name})
 
-    def parsimony_score(self) -> float:
-        return 0.1
-
-    def to_expr(self) -> str:
-        return format_factor(self)
-
-    def to_dict(self) -> dict[str, Any]:
-        return factor_to_dict(self)
-
-    def to_json(self) -> str:
-        return factor_to_json(self)
-
 
 @dataclass(frozen=True, slots=True)
 class ConstNode:
@@ -200,18 +193,6 @@ class ConstNode:
 
     def referenced_fields(self) -> frozenset[str]:
         return frozenset()
-
-    def parsimony_score(self) -> float:
-        return 0.1
-
-    def to_expr(self) -> str:
-        return format_factor(self)
-
-    def to_dict(self) -> dict[str, Any]:
-        return factor_to_dict(self)
-
-    def to_json(self) -> str:
-        return factor_to_json(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,22 +242,37 @@ class OpNode:
             )
 
         canonical_params: list[tuple[str, int | float]] = []
-        if spec.min_window is not None:
-            window = _normalize_int(
-                raw_params["window"],
-                context=f"{self.op} window",
-                min_value=spec.min_window,
-            )
-            canonical_params.append(("window", window))
-        elif self.op == "clip":
-            lower = _normalize_float(raw_params["lower"], context="clip lower")
-            upper = _normalize_float(raw_params["upper"], context="clip upper")
+        for param_name, param_kind in spec.param_specs:
+            if param_kind == "int":
+                min_val = spec.min_window if spec.min_window is not None else 1
+                canonical_params.append(
+                    (
+                        param_name,
+                        _normalize_int(
+                            raw_params[param_name],
+                            context=f"{self.op} {param_name}",
+                            min_value=min_val,
+                        ),
+                    )
+                )
+            else:
+                canonical_params.append(
+                    (
+                        param_name,
+                        _normalize_float(
+                            raw_params[param_name],
+                            context=f"{self.op} {param_name}",
+                        ),
+                    )
+                )
+
+        if len(canonical_params) == 2 and canonical_params[0][0] == "lower":
+            lower = float(canonical_params[0][1])
+            upper = float(canonical_params[1][1])
             if lower > upper:
                 raise FactorValidationError(
                     f"clip lower bound ({lower}) must not exceed upper bound ({upper})"
                 )
-            canonical_params.append(("lower", lower))
-            canonical_params.append(("upper", upper))
 
         object.__setattr__(self, "params", tuple(canonical_params))
 
@@ -298,10 +294,6 @@ class OpNode:
     def operator_count(self) -> int:
         return 1 + sum(arg.operator_count for arg in self.args)
 
-    @property
-    def params_dict(self) -> dict[str, int | float]:
-        return dict(self.params)
-
     def get_int_param(self, name: str) -> int:
         for key, value in self.params:
             if key == name and isinstance(value, int) and not isinstance(value, bool):
@@ -319,18 +311,6 @@ class OpNode:
         for arg in self.args:
             fields.update(arg.referenced_fields())
         return frozenset(fields)
-
-    def parsimony_score(self) -> float:
-        return float(self.operator_count) + 0.5 * float(self.depth) + 0.1 * float(self.node_count)
-
-    def to_expr(self) -> str:
-        return format_factor(self)
-
-    def to_dict(self) -> dict[str, Any]:
-        return factor_to_dict(self)
-
-    def to_json(self) -> str:
-        return factor_to_json(self)
 
 
 FactorNode = FieldNode | ConstNode | OpNode
@@ -467,7 +447,7 @@ def factor_from_dict(
     if not isinstance(payload, Mapping):
         raise FactorSyntaxError("Factor payload must be a mapping")
     version = payload.get("schema_version")
-    if isinstance(version, bool) or version != AST_SCHEMA_VERSION:
+    if not isinstance(version, int) or isinstance(version, bool) or version != AST_SCHEMA_VERSION:
         raise FactorValidationError(
             f"Unsupported Factor AST schema_version: {version!r} (expected {AST_SCHEMA_VERSION})"
         )
@@ -511,20 +491,14 @@ class _Token:
 
 def _tokenize(text: str) -> list[_Token]:
     tokens: list[_Token] = []
-    idx = 0
-    length = len(text)
-    while idx < length:
-        match = _TOKEN_RE.match(text, idx)
-        if match is None:
-            break
+    for match in _TOKEN_RE.finditer(text):
         kind = match.lastgroup
-        if kind is None:
-            break
+        if kind is None or kind == "WS":
+            continue
         raw = match.group(kind)
         if kind == "MISMATCH":
             raise FactorSyntaxError(f"Unexpected character {raw!r} at position {match.start(kind)}")
         tokens.append(_Token(kind=kind, text=raw, pos=match.start(kind)))
-        idx = match.end()
     return tokens
 
 
@@ -599,11 +573,11 @@ class _Parser:
                 break
         self._consume("RPAREN")
 
-        total_expected = spec.arity + len(spec.param_names)
+        total_expected = spec.arity + len(spec.param_specs)
         if len(raw_items) != total_expected:
             raise FactorValidationError(
                 f"Operator {op_name!r} expects {total_expected} argument(s) "
-                f"({spec.arity} expression(s) + {len(spec.param_names)} parameter(s)), "
+                f"({spec.arity} expression(s) + {len(spec.param_specs)} parameter(s)), "
                 f"got {len(raw_items)}"
             )
 
@@ -611,15 +585,17 @@ class _Parser:
         param_items = raw_items[spec.arity :]
         parsed_params: list[tuple[str, int | float]] = []
 
-        for param_name, (node_val, param_tok) in zip(spec.param_names, param_items, strict=True):
+        for (param_name, param_kind), (node_val, param_tok) in zip(
+            spec.param_specs, param_items, strict=True
+        ):
             if param_tok is None or not isinstance(node_val, ConstNode):
                 raise FactorValidationError(
                     f"Operator {op_name!r} parameter {param_name!r} must be a numeric literal"
                 )
-            if param_name == "window":
+            if param_kind == "int":
                 if not _INT_LITERAL_RE.match(param_tok.text):
                     raise FactorValidationError(
-                        f"Operator {op_name!r} window must be an integer literal, "
+                        f"Operator {op_name!r} {param_name} must be an integer literal, "
                         f"got {param_tok.text!r}"
                     )
                 parsed_params.append((param_name, int(param_tok.text)))
