@@ -521,8 +521,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--output-dir",
         default=None,
         help=(
-            "Optional directory to export report.md, metrics.json, "
-            "Parquet curves, and locked_portfolio.json."
+            "Directory to export the offline artifact package (report.md, metrics.json, "
+            "Parquet curves, locked_portfolio.json). Defaults to an isolated folder under "
+            "artifacts/research/."
         ),
     )
     research_parser.add_argument(
@@ -958,9 +959,17 @@ def _handle_research(
             factor_specs=factor_specs,
             clock=context.clock,
         )
-        exported_paths: dict[str, Path] | None = None
         if args.output_dir is not None:
-            exported_paths = result.export(Path(str(args.output_dir)))
+            resolved_out_dir = Path(str(args.output_dir))
+        else:
+            ts_slug = context.clock.now_utc().strftime("%Y%m%dT%H%M%SZ")
+            short_hash = result.protocol.protocol_hash[:8]
+            resolved_out_dir = (
+                Path("artifacts")
+                / "research"
+                / f"{ts_slug}_{research_cfg.combiner.method}_{short_hash}"
+            )
+        exported_paths = result.export(resolved_out_dir)
     except (
         DataError,
         ExecutionError,
@@ -976,14 +985,13 @@ def _handle_research(
 
     if args.as_json:
         payload = result.to_report_dict()
-        if exported_paths is not None:
-            payload["exported_files"] = {k: str(v) for k, v in exported_paths.items()}
+        payload["output_dir"] = str(resolved_out_dir)
+        payload["exported_files"] = {k: str(v) for k, v in exported_paths.items()}
         out.write(json.dumps(payload, indent=2) + "\n")
         return 0
 
     out.write(result.format_text_report())
-    if exported_paths is not None:
-        out.write(f"Exported offline research artifact package to {args.output_dir}\n")
+    out.write(f"Exported offline research artifact package to {resolved_out_dir}\n")
     return 0
 
 

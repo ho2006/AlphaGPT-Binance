@@ -16,7 +16,7 @@ from alphagpt_binance.data.models import DAY_MS, HOUR_MS
 from alphagpt_binance.execution.broker import FundingSettlementInput
 from alphagpt_binance.factors.ast import EPS
 from alphagpt_binance.factors.panel import FactorPanel
-from alphagpt_binance.research.combiners import FoldFactorFit
+from alphagpt_binance.research.combiners import FoldFactorFit, rasterize_bar_funding
 
 EULER_GAMMA: float = 0.5772156649015329
 RegimeLabel = Literal["bull", "bear"]
@@ -344,6 +344,8 @@ def _segment_metrics(
 def compute_yearly_breakdown(
     equity_curve: pd.DataFrame,
     btc_equity_curve: pd.DataFrame | None = None,
+    *,
+    initial_equity: float | None = None,
 ) -> tuple[YearlyBreakdownRow, ...]:
     """Break down OOS performance by UTC calendar year alongside BTC Buy & Hold."""
     if equity_curve.empty:
@@ -368,7 +370,10 @@ def compute_yearly_breakdown(
     for yr in unique_years:
         idx = np.flatnonzero(years == yr)
         first_i = int(idx[0])
-        prev_eq = float(equities[first_i - 1]) if first_i > 0 else float(equities[0])
+        if first_i > 0:
+            prev_eq = float(equities[first_i - 1])
+        else:
+            prev_eq = float(initial_equity) if initial_equity is not None else float(equities[0])
         tot_ret, d_sharpe, max_dd, ann_vol = _segment_metrics(
             bars_ms=bars_ms[idx],
             equities=equities[idx],
@@ -378,9 +383,15 @@ def compute_yearly_breakdown(
         btc_ret: float | None = None
         excess_ret: float | None = None
         if btc_eq_by_bar:
-            start_bar = int(bars_ms[first_i - 1]) if first_i > 0 else int(bars_ms[first_i])
             end_bar = int(bars_ms[int(idx[-1])])
-            b0 = btc_eq_by_bar.get(start_bar)
+            if first_i > 0:
+                b0 = btc_eq_by_bar.get(int(bars_ms[first_i - 1]))
+            else:
+                b0 = (
+                    float(initial_equity)
+                    if initial_equity is not None
+                    else btc_eq_by_bar.get(int(bars_ms[first_i]))
+                )
             b1 = btc_eq_by_bar.get(end_bar)
             if b0 is not None and b1 is not None and b0 > 0.0:
                 btc_ret = (b1 / b0) - 1.0
@@ -408,6 +419,7 @@ def compute_bull_bear_regime_breakdown(
     reference_prices: npt.NDArray[np.float64],
     reference_bars_ms: npt.NDArray[np.int64],
     lookback_bars: int = 720,
+    initial_equity: float | None = None,
 ) -> tuple[RegimeBreakdownRow, ...]:
     """Segment OOS bars causally into Bull (`rolling_ret >= 0`) and Bear (`rolling_ret < 0`)."""
     if equity_curve.empty or reference_prices.size == 0:
@@ -430,8 +442,10 @@ def compute_bull_bear_regime_breakdown(
         if math.isfinite(p_now) and math.isfinite(p_past) and p_past > 0.0 and p_now > 0.0:
             is_bull[i] = (p_now / p_past - 1.0) >= 0.0
 
-    # Per-bar compounded returns
+    # Per-bar compounded returns (including bar-0 entry cost/return when initial_equity is known).
     bar_rets = np.zeros(n_oos, dtype=np.float64)
+    if initial_equity is not None and initial_equity > 0.0 and math.isfinite(equities[0]):
+        bar_rets[0] = (float(equities[0]) / float(initial_equity)) - 1.0
     for i in range(1, n_oos):
         if equities[i - 1] > 0.0 and math.isfinite(equities[i]):
             bar_rets[i] = (equities[i] / equities[i - 1]) - 1.0
@@ -497,7 +511,8 @@ def compute_factor_marginal_attribution(
     panel: FactorPanel,
     funding_schedule: Mapping[int, Sequence[FundingSettlementInput]],
     fold_fits: Sequence[FoldFactorFit],
-    total_costs_frac: float,
+    equity_curve: pd.DataFrame,
+    initial_equity: float,
 ) -> tuple[FactorMarginalAttributionRow, ...]:
     """Compute per-Factor marginal return contribution, exposure share, and weight stability."""
     t_len, n_syms = panel.shape
@@ -507,13 +522,11 @@ def compute_factor_marginal_attribution(
     bar_to_idx = {int(bars_ms[i]): i for i in range(t_len)}
 
     # Next-bar net return matrix r_next[t, i] for holding from bar t to t+1.
-    bar_funding = np.zeros((t_len, n_syms), dtype=np.float64)
-    for b_idx, events in funding_schedule.items():
-        if 0 <= b_idx < t_len:
-            for ev in events:
-                col = sym_to_col.get(ev.symbol)
-                if col is not None and math.isfinite(ev.funding_rate):
-                    bar_funding[b_idx, col] += float(ev.funding_rate)
+    bar_funding = rasterize_bar_funding(
+        t_len=t_len,
+        symbols=panel.symbols,
+        funding_schedule=funding_schedule,
+    )
 
     next_net_ret = np.zeros((t_len, n_syms), dtype=np.float64)
     for t in range(t_len - 1):
@@ -527,6 +540,19 @@ def compute_factor_marginal_attribution(
             next_net_ret[t, valid] = (close[t + 1, valid] / close[t, valid] - 1.0) - bar_funding[
                 t + 1, valid
             ]
+
+    # Per-bar execution cost return fraction: (bar_fees + bar_slippage) / equity_before_bar.
+    bar_cost_frac_by_ms: dict[int, float] = {}
+    if not equity_curve.empty:
+        eq_bars = equity_curve["decision_bar_ms"].to_numpy(dtype=np.int64, copy=False)
+        eq_vals = equity_curve["equity"].to_numpy(dtype=np.float64, copy=False)
+        fees_arr = equity_curve["bar_fees"].to_numpy(dtype=np.float64, copy=False)
+        slip_arr = equity_curve["bar_slippage_cost"].to_numpy(dtype=np.float64, copy=False)
+        prev_eq = initial_equity
+        for i in range(eq_bars.size):
+            cost_usdt = float(fees_arr[i]) + float(slip_arr[i])
+            bar_cost_frac_by_ms[int(eq_bars[i])] = cost_usdt / prev_eq if prev_eq > 0.0 else 0.0
+            prev_eq = float(eq_vals[i])
 
     all_factors: list[str] = []
     seen: set[str] = set()
@@ -543,6 +569,7 @@ def compute_factor_marginal_attribution(
                 all_factors.append(fname)
 
     gross_contrib: dict[str, float] = {fname: 0.0 for fname in all_factors}
+    cost_contrib: dict[str, float] = {fname: 0.0 for fname in all_factors}
     abs_exp_sum: dict[str, float] = {fname: 0.0 for fname in all_factors}
     n_oos_bars = (
         int(attribution_frame["decision_bar_ms"].nunique()) if not attribution_frame.empty else 1
@@ -553,8 +580,12 @@ def compute_factor_marginal_attribution(
         f_syms = attribution_frame["symbol"].to_numpy(copy=False)
         f_names = attribution_frame["factor_name"].to_numpy(copy=False)
         f_exps = attribution_frame["exposure_contribution"].to_numpy(dtype=np.float64, copy=False)
+
+        bar_total_abs_exp: dict[int, float] = {}
+        bar_factor_abs_exp: dict[tuple[int, str], float] = {}
         for i in range(f_bars.size):
-            b_idx_opt = bar_to_idx.get(int(f_bars[i]))
+            b_ms = int(f_bars[i])
+            b_idx_opt = bar_to_idx.get(b_ms)
             col_opt = sym_to_col.get(str(f_syms[i]))
             if b_idx_opt is None or col_opt is None:
                 continue
@@ -565,7 +596,18 @@ def compute_factor_marginal_attribution(
             gross_contrib[fname] = gross_contrib.get(fname, 0.0) + exp_val * float(
                 next_net_ret[b_idx_opt, col_opt]
             )
-            abs_exp_sum[fname] = abs_exp_sum.get(fname, 0.0) + abs(exp_val)
+            abs_e = abs(exp_val)
+            abs_exp_sum[fname] = abs_exp_sum.get(fname, 0.0) + abs_e
+            bar_total_abs_exp[b_ms] = bar_total_abs_exp.get(b_ms, 0.0) + abs_e
+            key = (b_ms, fname)
+            bar_factor_abs_exp[key] = bar_factor_abs_exp.get(key, 0.0) + abs_e
+
+        for (b_ms, fname), fac_abs in bar_factor_abs_exp.items():
+            tot_abs = bar_total_abs_exp.get(b_ms, 0.0)
+            if tot_abs > EPS:
+                cost_contrib[fname] = cost_contrib.get(fname, 0.0) + (
+                    bar_cost_frac_by_ms.get(b_ms, 0.0) * (fac_abs / tot_abs)
+                )
 
     total_abs_exp = sum(abs_exp_sum.values())
     rows: list[FactorMarginalAttributionRow] = []
@@ -581,7 +623,7 @@ def compute_factor_marginal_attribution(
         mean_abs_exp = abs_exp_sum[fname] / float(max(n_oos_bars, 1))
         exp_share = abs_exp_sum[fname] / total_abs_exp if total_abs_exp > EPS else 0.0
         gross_ret = gross_contrib[fname]
-        net_ret_est = gross_ret - total_costs_frac * exp_share
+        net_ret_est = gross_ret - cost_contrib[fname]
 
         rows.append(
             FactorMarginalAttributionRow(

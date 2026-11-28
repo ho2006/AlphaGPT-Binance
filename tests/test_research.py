@@ -204,7 +204,16 @@ def test_sealed_holdout_guard_blocks_reads_and_requests_into_recent_six_months(
         guarded.read_bars_1h("BTCUSDT", end_decision_bar_ms=bounds.holdout_start_ms)
 
     with pytest.raises(SealedHoldoutViolationError, match="Sealed Holdout"):
+        guarded.read_bars_1h("BTCUSDT", start_open_ms=bounds.holdout_start_ms)
+
+    with pytest.raises(SealedHoldoutViolationError, match="Sealed Holdout"):
         guarded.read_funding_rates("BTCUSDT", end_ms=bounds.holdout_start_ms)
+
+    with pytest.raises(SealedHoldoutViolationError, match="Sealed Holdout"):
+        guarded.read_funding_rates("BTCUSDT", start_ms=bounds.holdout_start_ms)
+
+    with pytest.raises(SealedHoldoutViolationError, match="read-only"):
+        guarded.transaction()
 
 
 def test_sealed_holdout_guard_allows_single_final_unlock_and_records_protocol_hashes(
@@ -484,13 +493,14 @@ def test_purged_walk_forward_enforces_purge_embargo_isolation_and_zero_future_le
             <= fold.spec.test_start_ms - wf_cfg.embargo_hours * HOUR_MS
         )
 
-    # Verify adjacent folds are contiguous and compound equity continuously with real costs
+    # Verify adjacent folds are contiguous and compound equity continuously with real switch costs
     assert wf_clean.folds[1].spec.test_start_ms == wf_clean.folds[0].spec.test_end_ms + HOUR_MS
     assert abs(wf_clean.folds[1].equity_start - wf_clean.folds[0].equity_end) < 1e-9
     assert wf_clean.backtest.metrics.total_fees > 0.0
     assert wf_clean.backtest.metrics.total_slippage_cost > 0.0
-    assert wf_clean.folds[1].transition_fees >= 0.0
-    assert any(f.transition_turnover > 0.0 for f in wf_clean.folds)
+    assert wf_clean.folds[1].transition_turnover > 0.0
+    assert wf_clean.folds[1].transition_fees > 0.0
+    assert wf_clean.folds[1].transition_slippage > 0.0
 
     # Zero-leakage mutation proof: wildly corrupt prices AFTER Fold 0's max_train_label_end_ms
     # (i.e. inside the embargo gap AND Fold 0's test window). Fold 0's fitted weights and
@@ -541,8 +551,21 @@ def test_purged_walk_forward_enforces_purge_embargo_isolation_and_zero_future_le
     assert len(rolling_folds) >= 2
     assert rolling_folds[1].train_start_ms > rolling_folds[0].train_start_ms
 
+    # Direct run_purged_walk_forward with final holdout unlock also enforces one-shot consumption.
+    unlock_cfg = ResearchConfig(
+        walk_forward=wf_cfg,
+        combiner=CombinerConfig(method="ridge", label_horizon_hours=24, l2_alpha=0.5),
+        holdout=SealedHoldoutPolicy(holdout_months=6, allow_final_unlock=True),
+        rebalance_cadence_hours=4,
+        use_dynamic_universe=False,
+    )
+    wf_unlock = run_purged_walk_forward(store_clean, unlock_cfg, factor_specs=factors)
+    assert len(wf_unlock.folds) == 1
+    with pytest.raises(SealedHoldoutViolationError, match="already been consumed"):
+        run_purged_walk_forward(store_clean, unlock_cfg, factor_specs=factors)
 
-def test_baseline_suite_runs_all_four_benchmarks_on_identical_oos_window(tmp_path: Path) -> None:
+
+def test_baseline_suite_runs_all_four_entries_on_identical_oos_window(tmp_path: Path) -> None:
     from alphagpt_binance.data import UniverseConfig
     from alphagpt_binance.execution.broker import CostModelConfig
     from alphagpt_binance.factors import get_seed_factors
@@ -642,7 +665,8 @@ def test_dsr_and_breakdowns_satisfy_statistical_and_accounting_invariants() -> N
     # Rising first half (bull), falling second half (bear)
     t_arr = np.arange(n_bars, dtype=np.float64)
     btc_px = 50_000.0 * np.exp(0.30 * np.sin(math.pi * t_arr / n_bars))
-    eq_vals = 10_000.0 * np.exp(0.00005 * t_arr)
+    # Include an explicit bar-0 entry drag (-1%) to confirm bar-0 accounting is never dropped.
+    eq_vals = 9_900.0 * np.exp(0.00005 * t_arr)
     eq_df = pd.DataFrame(
         {
             "decision_bar_ms": bars_ms,
@@ -660,24 +684,34 @@ def test_dsr_and_breakdowns_satisfy_statistical_and_accounting_invariants() -> N
         }
     )
 
-    yearly = compute_yearly_breakdown(eq_df, btc_df)
+    yearly = compute_yearly_breakdown(eq_df, btc_df, initial_equity=10_000.0)
     years = [row.year for row in yearly]
     assert years == [2024, 2025]
     assert sum(row.decision_bar_count for row in yearly) == n_bars
+    # Product of (1 + year_return) across all years must match exact total return from 10_000.0
+    compounded_yearly = (1.0 + yearly[0].total_return) * (1.0 + yearly[1].total_return) - 1.0
+    expected_total = (float(eq_vals[-1]) / 10_000.0) - 1.0
+    assert abs(compounded_yearly - expected_total) < 1e-10
 
     regimes = compute_bull_bear_regime_breakdown(
         eq_df,
         reference_prices=btc_px,
         reference_bars_ms=bars_ms,
         lookback_bars=24 * 14,
+        initial_equity=10_000.0,
     )
     regime_names = {row.regime for row in regimes}
     assert {"bull", "bear"}.issubset(regime_names)
     assert sum(row.decision_bar_count for row in regimes) == n_bars
+    compounded_regimes = 1.0
+    for r in regimes:
+        compounded_regimes *= 1.0 + r.compounded_return
+    assert abs((compounded_regimes - 1.0) - expected_total) < 1e-10
 
 
 def test_research_cli_end_to_end_multi_year_reproducible_report_and_holdout_enforcement(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import io
 
@@ -686,13 +720,15 @@ def test_research_cli_end_to_end_multi_year_reproducible_report_and_holdout_enfo
     from alphagpt_binance.cli.main import RuntimeContext, run_cli
     from alphagpt_binance.runtime import HttpResponse, InMemoryHttpTransport
 
-    # 36-month (3-year) synthetic dataset: 2023-01-01 .. 2026-01-01
-    # 24m train + 6m OOS (2 quarters in 2025) + 6m Sealed Holdout (2025-07 .. 2026-01)
-    store_dir = tmp_path / "store_3y"
+    monkeypatch.chdir(tmp_path)
+
+    # 30-month synthetic dataset (2023-07-01 .. 2026-01-01):
+    # 12m train + 12m OOS across two UTC years (2024 & 2025) + 6m Sealed Holdout.
+    store_dir = tmp_path / "store_multi_year"
     _populate_multi_year_store(
         store_dir,
-        start_utc=datetime(2023, 1, 1, 0, 0, tzinfo=UTC),
-        days=1096,
+        start_utc=datetime(2023, 7, 1, 0, 0, tzinfo=UTC),
+        days=915,
     )
 
     def _ctx() -> RuntimeContext:
@@ -714,7 +750,7 @@ def test_research_cli_end_to_end_multi_year_reproducible_report_and_holdout_enfo
         "--seed-factors",
         "momentum_24h,momentum_72h,reversal_4h,funding_carry_24h,oi_growth_24h",
         "--train-months",
-        "24",
+        "12",
         "--test-months",
         "3",
         "--label-horizon-hours",
@@ -729,7 +765,10 @@ def test_research_cli_end_to_end_multi_year_reproducible_report_and_holdout_enfo
         "4",
         "--max-single-exposure",
         "0.35",
-        "--no-dynamic-universe",
+        "--min-listing-days",
+        "10",
+        "--volume-lookback-days",
+        "10",
         "--json",
     ]
 
@@ -761,18 +800,18 @@ def test_research_cli_end_to_end_multi_year_reproducible_report_and_holdout_enfo
     assert payload_a["cost_stress"] == payload_b["cost_stress"]
     assert payload_a["cadence_comparison"] == payload_b["cadence_comparison"]
 
-    # Verify all 4 mandatory Baseline Suite benchmarks are present
+    # Verify all 4 mandatory Baseline Suite entries, 2+ OOS years, and dynamic Universe execution
     assert set(payload_a["baselines"].keys()) == {
         "btc_buy_and_hold",
         "equal_weight_funding_carry",
         "cross_sectional_momentum",
         "equal_weight_seed_factors",
     }
-    # Verify 1.5x and 2.0x cost stress tests & 1h/4h/8h cadence comparison
     assert sorted(float(k) for k in payload_a["cost_stress"]) == [1.5, 2.0]
     assert sorted(int(k) for k in payload_a["cadence_comparison"]) == [1, 4, 8]
-    assert len(payload_a["yearly_breakdown"]) >= 1
-    assert len(payload_a["regime_breakdown"]) >= 1
+    oos_years = [int(row["year"]) for row in payload_a["yearly_breakdown"]]
+    assert {2024, 2025}.issubset(set(oos_years))
+    assert len(payload_a["regime_breakdown"]) >= 2
     assert len(payload_a["factor_attribution"]) == 5
 
     # Verify complete offline artifact package and bit-for-bit reproducibility
@@ -812,6 +851,20 @@ def test_research_cli_end_to_end_multi_year_reproducible_report_and_holdout_enfo
     holdout_start_ms = int(datetime(2025, 7, 1, 0, 0, tzinfo=UTC).timestamp() * 1000)
     assert int(eq_a["decision_bar_ms"].max()) < holdout_start_ms
 
+    # Omitting --output-dir automatically exports the artifact package and prints full text digest.
+    text_argv = [arg for arg in base_argv if arg != "--json"]
+    stdout_auto, stderr_auto = io.StringIO(), io.StringIO()
+    code_auto = run_cli(text_argv, context=_ctx(), stdout=stdout_auto, stderr=stderr_auto)
+    assert code_auto == 0, stderr_auto.getvalue()
+    auto_text = stdout_auto.getvalue()
+    assert "Equal-Weight Funding Carry" in auto_text
+    assert "Cross-Sectional Momentum" in auto_text
+    assert "Cost Stress:" in auto_text
+    assert "Cadence Comparison:" in auto_text
+    auto_dirs = list((tmp_path / "artifacts" / "research").iterdir())
+    assert len(auto_dirs) == 1
+    assert (auto_dirs[0] / "report.md").is_file()
+
     # Explicit request overlapping Sealed Holdout without unlock must fail cleanly
     err_blocked = io.StringIO()
     code_blocked = run_cli(
@@ -823,7 +876,8 @@ def test_research_cli_end_to_end_multi_year_reproducible_report_and_holdout_enfo
     assert code_blocked == 1
     assert "Sealed Holdout" in err_blocked.getvalue()
 
-    # Explicit one-shot final unlock succeeds once, records protocol hashes, then blocks reuse.
+    # Explicit one-shot final unlock succeeds once, records protocol hashes, then blocks reuse
+    # EVEN if caller passes a different --holdout-registry path (canonical store ledger enforces).
     registry = tmp_path / "sealed_registry.json"
     out_final = tmp_path / "research_final"
     stdout_f, stderr_f = io.StringIO(), io.StringIO()
@@ -847,14 +901,14 @@ def test_research_cli_end_to_end_multi_year_reproducible_report_and_holdout_enfo
     final_eq = pq.read_table(out_final / "equity_curve.parquet").to_pandas()
     assert int(final_eq["decision_bar_ms"].min()) >= holdout_start_ms
 
-    # Second attempt to unlock the same Sealed Holdout must be rejected!
+    # Second attempt (even with a brand-new registry path!) must be rejected by canonical ledger.
     err_reuse = io.StringIO()
     code_reuse = run_cli(
         [
             *base_argv,
             "--unlock-sealed-holdout",
             "--holdout-registry",
-            str(registry),
+            str(tmp_path / "bypass_attempt_registry.json"),
         ],
         context=_ctx(),
         stdout=io.StringIO(),

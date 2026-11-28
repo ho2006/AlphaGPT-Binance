@@ -119,6 +119,24 @@ class FoldFactorFit:
         }
 
 
+def rasterize_bar_funding(
+    *,
+    t_len: int,
+    symbols: tuple[str, ...],
+    funding_schedule: Mapping[int, Sequence[FundingSettlementInput]],
+) -> npt.NDArray[np.float64]:
+    """Rasterize scheduled Funding Settlement rates into a `[T, N]` per-bar rate matrix."""
+    sym_to_col = {sym: idx for idx, sym in enumerate(symbols)}
+    bar_funding = np.zeros((t_len, len(symbols)), dtype=np.float64)
+    for bar_idx, events in funding_schedule.items():
+        if 0 <= bar_idx < t_len:
+            for ev in events:
+                col = sym_to_col.get(ev.symbol)
+                if col is not None and math.isfinite(ev.funding_rate):
+                    bar_funding[bar_idx, col] += float(ev.funding_rate)
+    return bar_funding
+
+
 def compute_forward_net_labels(
     panel: FactorPanel,
     funding_schedule: Mapping[int, Sequence[FundingSettlementInput]],
@@ -133,16 +151,13 @@ def compute_forward_net_labels(
     t_len, n_syms = panel.shape
     close = panel.get_field("close")
     mask = panel.universe_mask
-    sym_to_col = {sym: idx for idx, sym in enumerate(panel.symbols)}
 
     # Sum Funding Settlement rates per bar index (settled in `(bars[t-1], bars[t]]`).
-    bar_funding = np.zeros((t_len, n_syms), dtype=np.float64)
-    for bar_idx, events in funding_schedule.items():
-        if 0 <= bar_idx < t_len:
-            for ev in events:
-                col = sym_to_col.get(ev.symbol)
-                if col is not None and math.isfinite(ev.funding_rate):
-                    bar_funding[bar_idx, col] += float(ev.funding_rate)
+    bar_funding = rasterize_bar_funding(
+        t_len=t_len,
+        symbols=panel.symbols,
+        funding_schedule=funding_schedule,
+    )
     cumsum_funding = np.cumsum(bar_funding, axis=0)
 
     horizon_ms = int(horizon_hours) * HOUR_MS
@@ -217,21 +232,24 @@ def _cross_sectional_zscore_matrix(
     *,
     clip: float | None,
 ) -> npt.NDArray[np.float64]:
-    """Cross-sectionally z-score each row across active contracts (matching portfolio scoring)."""
-    t_len, n_syms = raw.shape
-    out = np.full((t_len, n_syms), np.nan, dtype=np.float64)
-    for t in range(t_len):
-        valid = mask[t] & np.isfinite(raw[t])
-        if int(np.count_nonzero(valid)) < 2:
-            continue
-        vals = raw[t, valid]
-        centered = vals - float(np.mean(vals))
-        std = float(np.std(centered, ddof=0))
-        normed = centered / std if std > EPS else np.zeros_like(centered)
-        if clip is not None:
-            normed = np.clip(normed, -clip, clip)
-        out[t, valid] = normed
-    return out
+    """Vectorized cross-sectional z-score per row across active contracts."""
+    valid = mask & np.isfinite(raw)
+    counts = np.sum(valid, axis=1)
+    safe = np.where(valid, raw, 0.0)
+    denom_cnt = np.maximum(counts, 1).astype(np.float64)
+    means = np.sum(safe, axis=1) / denom_cnt
+    centered = np.where(valid, raw - means[:, None], 0.0)
+    stds = np.sqrt(np.sum(centered * centered, axis=1) / denom_cnt)
+    normed = np.where(
+        (counts >= 2)[:, None] & valid,
+        np.where(
+            stds[:, None] > EPS, centered / np.where(stds[:, None] > EPS, stds[:, None], 1.0), 0.0
+        ),
+        np.nan,
+    )
+    if clip is not None:
+        normed = np.where(np.isfinite(normed), np.clip(normed, -clip, clip), np.nan)
+    return normed
 
 
 def _soft_threshold(value: float, threshold: float) -> float:
@@ -346,22 +364,30 @@ def fit_factor_combiner(
     scaler_stds: dict[str, float] = {}
 
     row_indices = np.arange(0, t_len, sample_stride, dtype=np.int64)
+    sampled_mask = universe_mask[row_indices]
+    sampled_labels = demeaned_labels[row_indices]
+    sampled_finite_y = sampled_mask & np.isfinite(sampled_labels)
+    valid_row_counts = np.sum(sampled_finite_y, axis=1)
 
     for fname in factor_names:
         raw = factor_matrices[fname]
         if raw.shape != (t_len, n_syms):
             raise ValueError(f"Factor {fname!r} shape {raw.shape} != {(t_len, n_syms)}")
-        z_mat = _cross_sectional_zscore_matrix(raw, universe_mask, clip=config.score_clip)
-        z_factors.append(z_mat)
+        z_sampled = _cross_sectional_zscore_matrix(
+            raw[row_indices], sampled_mask, clip=config.score_clip
+        )
+        z_factors.append(z_sampled)
 
-        # Compute train-only per-factor Rank IC, ICIR, and signal turnover.
+        # Compute train-only per-factor Rank IC, ICIR, and signal turnover on sampled rows.
+        both_valid = sampled_finite_y & np.isfinite(z_sampled)
+        both_counts = np.sum(both_valid, axis=1)
+        ic_rows = np.flatnonzero(both_counts >= 3)
         ics: list[float] = []
-        for t in row_indices:
-            valid = universe_mask[t] & np.isfinite(z_mat[t]) & np.isfinite(demeaned_labels[t])
-            if int(np.count_nonzero(valid)) >= 3:
-                ic = _spearman_corr_1d(z_mat[t, valid], demeaned_labels[t, valid])
-                if math.isfinite(ic):
-                    ics.append(ic)
+        for r_idx in ic_rows:
+            vmask = both_valid[r_idx]
+            ic = _spearman_corr_1d(z_sampled[r_idx, vmask], sampled_labels[r_idx, vmask])
+            if math.isfinite(ic):
+                ics.append(ic)
         if len(ics) >= config.min_ic_observations:
             ic_arr = np.asarray(ics, dtype=np.float64)
             mean_ic = float(np.mean(ic_arr))
@@ -376,21 +402,26 @@ def fit_factor_combiner(
         factor_mean_ic[fname] = mean_ic
         factor_icir[fname] = icir
 
-        turn_vals: list[float] = []
-        for pos in range(1, row_indices.size):
-            t_prev = int(row_indices[pos - 1])
-            t_cur = int(row_indices[pos])
-            both = (
-                universe_mask[t_prev]
-                & universe_mask[t_cur]
-                & np.isfinite(z_mat[t_prev])
-                & np.isfinite(z_mat[t_cur])
+        if z_sampled.shape[0] >= 2:
+            z_prev = z_sampled[:-1]
+            z_cur = z_sampled[1:]
+            pair_valid = (
+                sampled_mask[:-1] & sampled_mask[1:] & np.isfinite(z_prev) & np.isfinite(z_cur)
             )
-            if bool(np.any(both)):
-                turn_vals.append(float(np.mean(np.abs(z_mat[t_cur, both] - z_mat[t_prev, both]))))
-        factor_turnover[fname] = float(np.mean(turn_vals)) if turn_vals else 0.0
+            pair_counts = np.sum(pair_valid, axis=1)
+            has_pair = pair_counts > 0
+            if bool(np.any(has_pair)):
+                diffs = np.where(pair_valid, np.abs(z_cur - z_prev), 0.0)
+                row_means = np.sum(diffs[has_pair], axis=1) / pair_counts[has_pair].astype(
+                    np.float64
+                )
+                factor_turnover[fname] = float(np.mean(row_means))
+            else:
+                factor_turnover[fname] = 0.0
+        else:
+            factor_turnover[fname] = 0.0
 
-        finite_vals = z_mat[universe_mask & np.isfinite(z_mat)]
+        finite_vals = z_sampled[sampled_mask & np.isfinite(z_sampled)]
         if finite_vals.size >= 2:
             scaler_means[fname] = float(np.mean(finite_vals))
             s_std = float(np.std(finite_vals, ddof=0))
@@ -399,29 +430,14 @@ def fit_factor_combiner(
             scaler_means[fname] = 0.0
             scaler_stds[fname] = 1.0
 
-    # Assemble pooled training design matrix X [n_samples, K] and target y [n_samples]
-    # strictly from sampled training rows where label is finite and at least one factor is finite.
-    x_rows: list[npt.NDArray[np.float64]] = []
-    y_rows: list[npt.NDArray[np.float64]] = []
-    valid_train_bars = 0
-    for t in row_indices:
-        y_row = demeaned_labels[t]
-        obs_mask = universe_mask[t] & np.isfinite(y_row)
-        if int(np.count_nonzero(obs_mask)) < 2:
-            continue
-        x_slice = np.column_stack([z_mat[t, obs_mask] for z_mat in z_factors])
-        has_any_factor = np.any(np.isfinite(x_slice), axis=1)
-        if not bool(np.any(has_any_factor)):
-            continue
-        x_clean = np.where(np.isfinite(x_slice[has_any_factor]), x_slice[has_any_factor], 0.0)
-        # Apply train-only per-factor centering & scaling
-        for k_idx, fname in enumerate(factor_names):
-            x_clean[:, k_idx] = (x_clean[:, k_idx] - scaler_means[fname]) / scaler_stds[fname]
-        x_rows.append(x_clean)
-        y_rows.append(y_row[obs_mask][has_any_factor])
-        valid_train_bars += 1
+    # Vectorized design-matrix assembly strictly from sampled training rows with >=2 labeled assets.
+    stacked_z = np.stack(z_factors, axis=-1)  # [T_s, N, K]
+    row_ok = valid_row_counts >= 2
+    has_any_factor = np.any(np.isfinite(stacked_z), axis=-1)
+    cell_ok = sampled_finite_y & row_ok[:, None] & has_any_factor
+    valid_train_bars = int(np.count_nonzero(np.any(cell_ok, axis=1)))
 
-    if not x_rows:
+    if not bool(np.any(cell_ok)):
         eq_weights, _ = _normalize_weights(
             factor_names,
             np.zeros(k_dim, dtype=np.float64),
@@ -440,8 +456,11 @@ def fit_factor_combiner(
             fallback_equal_weight=True,
         )
 
-    x_mat = np.vstack(x_rows)
-    y_vec = np.concatenate(y_rows)
+    x_raw = stacked_z[cell_ok]  # [n_samples, K]
+    mean_vec = np.array([scaler_means[fname] for fname in factor_names], dtype=np.float64)
+    std_vec_fit = np.array([scaler_stds[fname] for fname in factor_names], dtype=np.float64)
+    x_mat = (np.where(np.isfinite(x_raw), x_raw, 0.0) - mean_vec[None, :]) / std_vec_fit[None, :]
+    y_vec = sampled_labels[cell_ok]
     n_samples = int(y_vec.size)
     y_std = float(np.std(y_vec, ddof=0))
     y_norm = (y_vec - float(np.mean(y_vec))) / y_std if y_std > EPS else np.zeros_like(y_vec)
@@ -491,6 +510,12 @@ def fit_factor_combiner(
             max_iter=config.max_iter,
             tol=config.tol,
         )
+
+    # Fold train-only standardization scale back into cross-sectional z-score weights so OOS
+    # FactorPortfolioEngine scoring reproduces the exact fitted linear predictor without drift.
+    if config.method != "icir":
+        std_vec = np.array([scaler_stds[fname] for fname in factor_names], dtype=np.float64)
+        raw_w = raw_w / np.maximum(std_vec, EPS)
 
     weights_dict, used_fallback = _normalize_weights(
         factor_names,

@@ -1,4 +1,4 @@
-"""Mandatory four-strategy Baseline Suite evaluated identically through BacktestBroker."""
+"""Mandatory four-entry Baseline Suite evaluated identically through BacktestBroker."""
 
 from __future__ import annotations
 
@@ -15,15 +15,16 @@ from alphagpt_binance.execution.backtest_runner import (
     BacktestResult,
     _compute_backtest_metrics,
 )
-from alphagpt_binance.execution.broker import CostModelConfig
+from alphagpt_binance.execution.broker import CostModelConfig, FillRecord
 from alphagpt_binance.factors import FactorSpec, get_seed_factors
 from alphagpt_binance.portfolio import RiskEnvelopeConfig
 from alphagpt_binance.research.combiners import FoldFactorFit
 from alphagpt_binance.research.holdout import format_utc_ms
 from alphagpt_binance.research.walk_forward import (
+    BarMatrices,
     LoadedMarketContext,
     WalkForwardFoldSpec,
-    _extract_bar_market_states,
+    extract_bar_market_states,
     replay_walk_forward_oos,
 )
 
@@ -44,7 +45,7 @@ BASELINE_LABELS: dict[str, str] = {
 
 @dataclass(frozen=True, slots=True)
 class BaselineResult:
-    """Single Baseline Suite benchmark evaluated on the exact OOS window and cost model."""
+    """Single Baseline Suite entry evaluated on the exact OOS window and cost model."""
 
     name: str
     label: str
@@ -58,9 +59,16 @@ class BaselineResult:
         }
 
 
-def baseline_seed_factor_specs() -> tuple[FactorSpec, ...]:
-    """Return all curated seed FactorSpecs required to execute the mandatory Baseline Suite."""
-    return get_seed_factors()
+def _summarize_fills(
+    fills: Sequence[FillRecord],
+    *,
+    pre_equity: float,
+) -> tuple[int, float, float, float]:
+    fill_count = len(fills)
+    fees = sum(f.fee for f in fills)
+    slippage = sum(f.slippage_cost for f in fills)
+    turnover = sum(f.notional for f in fills) / pre_equity if pre_equity > 0.0 else 0.0
+    return fill_count, fees, slippage, turnover
 
 
 def _run_btc_buy_and_hold(
@@ -75,14 +83,7 @@ def _run_btc_buy_and_hold(
     panel = ctx.panel
     btc_sym = reference_symbol if reference_symbol in panel.symbols else panel.symbols[0]
     btc_col = panel.symbols.index(btc_sym)
-
-    close_mat = panel.get_field("close")
-    high_mat = panel.get_field("high")
-    low_mat = panel.get_field("low")
-    qvol_mat = panel.get_field("quote_volume")
-    mark_close_mat = panel.get_field("mark_close")
-    mark_high_mat = panel.get_field("mark_high")
-    mark_low_mat = panel.get_field("mark_low")
+    bar_matrices = BarMatrices.from_panel(panel)
 
     broker = BacktestBroker(
         specs=ctx.specs,
@@ -100,17 +101,10 @@ def _run_btc_buy_and_hold(
     for t_idx in range(oos_start_idx, oos_end_idx + 1):
         bar_ms = int(panel.decision_bars_ms[t_idx])
         bar_utc = format_utc_ms(bar_ms)
-        market_states = _extract_bar_market_states(
-            panel=panel,
+        market_states = extract_bar_market_states(
+            bar_matrices,
             t_idx=t_idx,
             bar_ms=bar_ms,
-            close_mat=close_mat,
-            high_mat=high_mat,
-            low_mat=low_mat,
-            qvol_mat=qvol_mat,
-            mark_close_mat=mark_close_mat,
-            mark_high_mat=mark_high_mat,
-            mark_low_mat=mark_low_mat,
         )
         broker.advance_bar(bar_ms, market_states)
 
@@ -138,11 +132,9 @@ def _run_btc_buy_and_hold(
                 )
                 rebalanced = True
                 rebalance_count += 1
-                bar_fill_count = len(res.fills)
-                bar_fees = sum(f.fee for f in res.fills)
-                bar_slippage = sum(f.slippage_cost for f in res.fills)
-                if snap_pre.equity > 0.0:
-                    bar_turnover = sum(f.notional for f in res.fills) / snap_pre.equity
+                bar_fill_count, bar_fees, bar_slippage, bar_turnover = _summarize_fills(
+                    res.fills, pre_equity=snap_pre.equity
+                )
             elif not entered and not force_flat:
                 res = broker.execute_target_exposures(
                     bar_ms,
@@ -152,11 +144,9 @@ def _run_btc_buy_and_hold(
                 entered = True
                 rebalanced = True
                 rebalance_count += 1
-                bar_fill_count = len(res.fills)
-                bar_fees = sum(f.fee for f in res.fills)
-                bar_slippage = sum(f.slippage_cost for f in res.fills)
-                if snap_pre.equity > 0.0:
-                    bar_turnover = sum(f.notional for f in res.fills) / snap_pre.equity
+                bar_fill_count, bar_fees, bar_slippage, bar_turnover = _summarize_fills(
+                    res.fills, pre_equity=snap_pre.equity
+                )
 
         snap_post = broker.get_account_snapshot()
         equity_rows.append(
@@ -275,7 +265,7 @@ def run_baseline_suite(
     rebalance_cadence_hours: int,
     seed_factor_catalog: Sequence[FactorSpec] | None = None,
 ) -> dict[str, BaselineResult]:
-    """Run all four mandatory Baseline Suite benchmarks on identical OOS bars and cost model."""
+    """Run all four mandatory Baseline Suite entries on identical OOS bars and cost model."""
     btc_bt = _run_btc_buy_and_hold(
         ctx=ctx,
         oos_start_idx=oos_start_idx,
@@ -325,7 +315,7 @@ def run_baseline_suite(
         rebalance_cadence_hours=rebalance_cadence_hours,
     )
 
-    ordered: dict[str, BaselineResult] = {
+    return {
         "btc_buy_and_hold": BaselineResult(
             name="btc_buy_and_hold",
             label=BASELINE_LABELS["btc_buy_and_hold"],
@@ -347,4 +337,3 @@ def run_baseline_suite(
             backtest=seed_bt,
         ),
     }
-    return ordered

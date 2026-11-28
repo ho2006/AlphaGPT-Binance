@@ -8,7 +8,6 @@ from alphagpt_binance.research.baselines import (
     BASELINE_LABELS,
     BASELINE_NAMES,
     BaselineResult,
-    baseline_seed_factor_specs,
     run_baseline_suite,
 )
 from alphagpt_binance.research.combiners import (
@@ -19,6 +18,7 @@ from alphagpt_binance.research.combiners import (
     ForwardLabelResult,
     compute_forward_net_labels,
     fit_factor_combiner,
+    rasterize_bar_funding,
 )
 from alphagpt_binance.research.diagnostics import (
     DsrDiagnostics,
@@ -51,6 +51,7 @@ from alphagpt_binance.research.runner import (
     run_research,
 )
 from alphagpt_binance.research.walk_forward import (
+    BarMatrices,
     LoadedMarketContext,
     ResearchConfig,
     WalkForwardConfig,
@@ -60,6 +61,7 @@ from alphagpt_binance.research.walk_forward import (
     WindowMode,
     build_purged_walk_forward_folds,
     build_sealed_holdout_fold,
+    extract_bar_market_states,
     fit_walk_forward_folds,
     load_research_market_context,
     replay_walk_forward_oos,
@@ -75,6 +77,7 @@ __all__ = [
     "COMBINER_METHODS",
     "RESEARCH_EQUITY_CURVE_SCHEMA",
     "WALK_FORWARD_FOLDS_SCHEMA",
+    "BarMatrices",
     "BaselineResult",
     "CadenceComparisonEntry",
     "CombinerConfig",
@@ -102,7 +105,6 @@ __all__ = [
     "WalkForwardReplayOutput",
     "WindowMode",
     "YearlyBreakdownRow",
-    "baseline_seed_factor_specs",
     "build_purged_walk_forward_folds",
     "build_sealed_holdout_fold",
     "compute_bull_bear_regime_breakdown",
@@ -110,11 +112,13 @@ __all__ = [
     "compute_factor_marginal_attribution",
     "compute_forward_net_labels",
     "compute_yearly_breakdown",
+    "extract_bar_market_states",
     "extract_daily_returns",
     "fit_factor_combiner",
     "fit_walk_forward_folds",
     "load_research_market_context",
     "missing_research_dependencies",
+    "rasterize_bar_funding",
     "replay_walk_forward_oos",
     "require_research_dependencies",
     "research_dependencies_available",

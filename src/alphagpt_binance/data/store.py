@@ -537,8 +537,15 @@ class ParquetMarketStore:
         end_ms: int | None = None,
     ) -> pd.DataFrame:
         """Read committed Funding Settlement rows for one contract, sorted ascending."""
+        min_ym = year_month_from_ms(start_ms) if start_ms is not None else None
+        max_ym = year_month_from_ms(end_ms) if end_ms is not None else None
         frame = self._read_symbol_partitions(
-            self.funding_dir, symbol, schema=FUNDING_RATES_SCHEMA, sort_col="funding_time_ms"
+            self.funding_dir,
+            symbol,
+            schema=FUNDING_RATES_SCHEMA,
+            sort_col="funding_time_ms",
+            min_year_month=min_ym,
+            max_year_month=max_ym,
         )
         if frame.empty:
             return frame

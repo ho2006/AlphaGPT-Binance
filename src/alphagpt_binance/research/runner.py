@@ -30,7 +30,6 @@ from alphagpt_binance.portfolio import FactorPortfolioConfig
 from alphagpt_binance.research.baselines import (
     BASELINE_NAMES,
     BaselineResult,
-    baseline_seed_factor_specs,
     run_baseline_suite,
 )
 from alphagpt_binance.research.diagnostics import (
@@ -221,10 +220,8 @@ class ResearchResult:
         }
 
     def format_text_report(self) -> str:
-        """Render a concise plain-text research & Baseline Suite comparison summary."""
+        """Render a complete plain-text research, Baseline Suite, DSR, and stress digest."""
         cm = self.candidate.metrics
-        btc_m = self.baselines["btc_buy_and_hold"].backtest.metrics
-        eq_seed_m = self.baselines["equal_weight_seed_factors"].backtest.metrics
         lines = [
             (
                 f"Research [{self.protocol.mode}] | {self.candidate.portfolio_name} | "
@@ -240,24 +237,49 @@ class ResearchResult:
                 f"Daily Sharpe={cm.daily_sharpe:.3f} | MaxDD={cm.max_drawdown:.2%} | "
                 f"Turnover={cm.annualized_turnover:.2f}x/yr | Costs={cm.total_costs:,.2f} USDT"
             ),
-            (
-                f"vs BTC Buy & Hold: Return={btc_m.total_return:.2%} "
-                f"(Delta={cm.total_return - btc_m.total_return:+.2%}) | "
-                f"Sharpe={btc_m.daily_sharpe:.3f} "
-                f"(Delta={cm.daily_sharpe - btc_m.daily_sharpe:+.3f})"
-            ),
-            (
-                f"vs Equal-Weight Seeds: Return={eq_seed_m.total_return:.2%} "
-                f"(Delta={cm.total_return - eq_seed_m.total_return:+.2%}) | "
-                f"Sharpe={eq_seed_m.daily_sharpe:.3f} "
-                f"(Delta={cm.daily_sharpe - eq_seed_m.daily_sharpe:+.3f})"
-            ),
-            (
-                f"DSR (N={self.dsr.n_trials}): P(SR* > SR_0)={self.dsr.dsr_probability:.4f} "
-                f"({'PASS' if self.dsr.passed else 'WARN'}) | "
-                f"SR_0_ann={self.dsr.expected_max_sharpe_null_annualized:.3f}"
-            ),
+            "Baseline Suite Comparison:",
         ]
+        for bname in BASELINE_NAMES:
+            bres = self.baselines[bname]
+            bm = bres.backtest.metrics
+            lines.append(
+                f"  - {bres.label}: Return={bm.total_return:.2%} "
+                f"(Delta={cm.total_return - bm.total_return:+.2%}) | "
+                f"Sharpe={bm.daily_sharpe:.3f} "
+                f"(Delta={cm.daily_sharpe - bm.daily_sharpe:+.3f}) | "
+                f"MaxDD={bm.max_drawdown:.2%}"
+            )
+        lines.append(
+            f"DSR (N={self.dsr.n_trials}): P(SR* > SR_0)={self.dsr.dsr_probability:.4f} "
+            f"({'PASS' if self.dsr.passed else 'WARN'}) | "
+            f"SR_0_ann={self.dsr.expected_max_sharpe_null_annualized:.3f}"
+        )
+        stress_parts = [
+            f"{entry.cost_multiplier:.1f}x: Ret={entry.metrics.total_return:.2%} "
+            f"Sharpe={entry.metrics.daily_sharpe:.3f}"
+            for _, entry in sorted(self.cost_stress.items(), key=lambda kv: float(kv[0]))
+        ]
+        if stress_parts:
+            lines.append("Cost Stress: " + " | ".join(stress_parts))
+        cadence_parts = [
+            f"{entry.cadence_hours}h: Ret={entry.metrics.total_return:.2%} "
+            f"Sharpe={entry.metrics.daily_sharpe:.3f}"
+            for _, entry in sorted(self.cadence_comparison.items(), key=lambda kv: int(kv[0]))
+        ]
+        if cadence_parts:
+            lines.append("Cadence Comparison: " + " | ".join(cadence_parts))
+        if self.yearly_breakdown:
+            yr_parts = [
+                f"{row.year}: {row.total_return:.2%} (Sharpe={row.daily_sharpe:.2f})"
+                for row in self.yearly_breakdown
+            ]
+            lines.append("Yearly Breakdown: " + " | ".join(yr_parts))
+        if self.factor_attribution:
+            top_parts = [
+                f"{row.factor_name}={row.gross_marginal_return:+.2%} (w={row.mean_weight:+.2f})"
+                for row in self.factor_attribution[:5]
+            ]
+            lines.append("Top Factor Attribution: " + ", ".join(top_parts))
         return "\n".join(lines) + "\n"
 
     def format_markdown_report(self) -> str:
@@ -297,7 +319,7 @@ class ResearchResult:
             "## Baseline Suite Comparison (Identical OOS Window, Universe & Cost Model)",
             "",
             (
-                "| Strategy | Total Return | CAGR | Daily Sharpe | Calmar | Max DD | "
+                "| Portfolio / Baseline | Total Return | CAGR | Daily Sharpe | Calmar | Max DD | "
                 "Ann. Vol | Ann. Turnover | Total Costs (USDT) | Funding PnL (USDT) | Liq. |"
             ),
             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -597,13 +619,11 @@ def run_research(
         factor_expressions=factor_expressions,
         clock=clock,
     )
-    registry_path: Path | None = None
     if config.holdout.allow_final_unlock:
-        registry_path = guard.default_registry_path(store)
-        guard.verify_not_consumed(protocol, registry_path=registry_path)
+        guard.verify_not_consumed(protocol, store=store)
 
     guarded_store = guard.guard_store(store, bounds)
-    seed_baseline_specs = baseline_seed_factor_specs()
+    seed_baseline_specs = get_seed_factors()
     ctx = load_research_market_context(
         guarded_store,
         factor_specs=active_factors,
@@ -692,16 +712,22 @@ def run_research(
             sharpe_vs_btc=stress_bt.metrics.daily_sharpe - btc_bt.metrics.daily_sharpe,
         )
 
-    # Decision Bar cadence comparison (1h / 4h / 8h).
+    # Decision Bar cadence comparison (1h / 4h / 8h), re-fitting each cadence at its own stride.
     cadence_comparison: dict[str, CadenceComparisonEntry] = {}
     for cadence in config.cadence_comparison_hours:
         if cadence == config.rebalance_cadence_hours:
             cadence_metrics = candidate_bt.metrics
         else:
+            cad_fits = fit_walk_forward_folds(
+                ctx=ctx,
+                fold_specs=fold_specs,
+                combiner_config=config.combiner,
+                sample_stride=cadence,
+            )
             cad_bt, _cf, _ccfg = replay_walk_forward_oos(
                 ctx=ctx,
                 fold_specs=fold_specs,
-                fold_fits=fold_fits,
+                fold_fits=cad_fits,
                 portfolio_name=f"wf_{config.combiner.method}_{cadence}h",
                 risk_envelope=config.risk_envelope,
                 cost_model=config.cost_model,
@@ -728,6 +754,7 @@ def run_research(
     yearly_breakdown = compute_yearly_breakdown(
         candidate_bt.equity_curve,
         btc_equity_curve=btc_bt.equity_curve,
+        initial_equity=config.initial_equity,
     )
     ref_prices = _build_macro_reference_series(
         symbols=ctx.panel.symbols,
@@ -739,23 +766,20 @@ def run_research(
         candidate_bt.equity_curve,
         reference_prices=ref_prices,
         reference_bars_ms=ctx.panel.decision_bars_ms,
-    )
-    total_costs_frac = (
-        candidate_bt.metrics.total_costs / config.initial_equity
-        if config.initial_equity > 0.0
-        else 0.0
+        initial_equity=config.initial_equity,
     )
     factor_attribution = compute_factor_marginal_attribution(
         attribution_frame=candidate_bt.attribution_frame,
         panel=ctx.panel,
         funding_schedule=ctx.funding_schedule,
         fold_fits=fold_fits,
-        total_costs_frac=total_costs_frac,
+        equity_curve=candidate_bt.equity_curve,
+        initial_equity=config.initial_equity,
     )
 
     # Record one-shot Sealed Holdout consumption strictly after successful completion.
-    if config.holdout.allow_final_unlock and registry_path is not None:
-        guard.consume_final_unlock(protocol, registry_path=registry_path)
+    if config.holdout.allow_final_unlock:
+        guard.consume_final_unlock(protocol, store=store)
 
     return ResearchResult(
         config=config,

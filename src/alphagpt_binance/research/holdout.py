@@ -70,6 +70,41 @@ def _sha256_json(payload: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(65_536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _hash_store_contents(store: ParquetMarketStore) -> list[dict[str, Any]]:
+    """Hash committed Parquet and metadata files inside the store for tamper-evident audits."""
+    entries: list[dict[str, Any]] = []
+    root = store.root_dir
+    for sub in (store.bars_dir, store.funding_dir, store.metadata_dir):
+        if not sub.exists():
+            continue
+        for file_path in sorted(sub.rglob("*")):
+            if not file_path.is_file():
+                continue
+            # Exclude the holdout ledger itself so recording consumption never mutates dataset_hash.
+            if file_path.name == "sealed_holdout_ledger.json" or ".tmp." in file_path.name:
+                continue
+            rel = file_path.relative_to(root).as_posix()
+            entries.append(
+                {
+                    "path": rel,
+                    "size": file_path.stat().st_size,
+                    "sha256": _sha256_file(file_path),
+                }
+            )
+    return entries
+
+
 @dataclass(frozen=True, slots=True)
 class SealedHoldoutPolicy:
     """Policy governing Sealed Holdout isolation and explicit one-shot final verification."""
@@ -168,6 +203,12 @@ class HoldoutGuardedStore(ParquetMarketStore):
     def max_allowed_bar_ms(self) -> int:
         return self._max_allowed_bar_ms
 
+    def transaction(self) -> Any:
+        """Forbid mutating a store through a Sealed Holdout read-only guard."""
+        raise SealedHoldoutViolationError(
+            "HoldoutGuardedStore is strictly read-only; mutations are forbidden."
+        )
+
     def read_bars_1h(
         self,
         symbol: str,
@@ -176,6 +217,12 @@ class HoldoutGuardedStore(ParquetMarketStore):
         end_decision_bar_ms: int | None = None,
         columns: Sequence[str] | None = None,
     ) -> pd.DataFrame:
+        if start_open_ms is not None and (start_open_ms + HOUR_MS) > self._max_allowed_bar_ms:
+            raise SealedHoldoutViolationError(
+                f"Sealed Holdout guard blocked read_bars_1h({symbol!r}) starting at "
+                f"{format_utc_ms(start_open_ms + HOUR_MS)} beyond dev ceiling "
+                f"{format_utc_ms(self._max_allowed_bar_ms)}."
+            )
         if end_decision_bar_ms is not None and end_decision_bar_ms > self._max_allowed_bar_ms:
             raise SealedHoldoutViolationError(
                 f"Sealed Holdout guard blocked read_bars_1h({symbol!r}) up to "
@@ -201,6 +248,12 @@ class HoldoutGuardedStore(ParquetMarketStore):
         start_ms: int | None = None,
         end_ms: int | None = None,
     ) -> pd.DataFrame:
+        if start_ms is not None and start_ms > self._max_allowed_bar_ms:
+            raise SealedHoldoutViolationError(
+                f"Sealed Holdout guard blocked read_funding_rates({symbol!r}) starting at "
+                f"{format_utc_ms(start_ms)} beyond dev ceiling "
+                f"{format_utc_ms(self._max_allowed_bar_ms)}."
+            )
         if end_ms is not None and end_ms > self._max_allowed_bar_ms:
             raise SealedHoldoutViolationError(
                 f"Sealed Holdout guard blocked read_funding_rates({symbol!r}) up to "
@@ -364,6 +417,7 @@ class SealedHoldoutGuard:
             "bounds": bounds.to_dict(),
             "symbols": symbol_spans,
             "manifest": manifest,
+            "files": _hash_store_contents(store),
         }
         dataset_hash = _sha256_json(dataset_descriptor)
 
@@ -399,16 +453,37 @@ class SealedHoldoutGuard:
             executed_at_utc=executed_at,
         )
 
+    def _registry_targets(
+        self,
+        *,
+        store: ParquetMarketStore | None = None,
+        registry_path: Path | None = None,
+    ) -> tuple[Path, ...]:
+        """Resolve all ledgers to enforce/record (always including the canonical store ledger)."""
+        targets: list[Path] = []
+        if store is not None:
+            targets.append(store.metadata_dir / "sealed_holdout_ledger.json")
+        explicit = registry_path if registry_path is not None else self._policy.registry_path
+        if explicit is not None:
+            resolved = Path(explicit)
+            if all(t.resolve() != resolved.resolve() for t in targets):
+                targets.append(resolved)
+        if not targets:
+            raise SealedHoldoutViolationError(
+                "Sealed Holdout final unlock requires a store or concrete registry_path to "
+                "record one-shot consumption."
+            )
+        return tuple(targets)
+
     def default_registry_path(self, store: ParquetMarketStore) -> Path:
-        """Resolve the default one-shot Sealed Holdout consumption ledger path."""
-        if self._policy.registry_path is not None:
-            return self._policy.registry_path
+        """Resolve the canonical one-shot Sealed Holdout consumption ledger path."""
         return store.metadata_dir / "sealed_holdout_ledger.json"
 
     def verify_not_consumed(
         self,
         fingerprint: ProtocolFingerprint,
         *,
+        store: ParquetMarketStore | None = None,
         registry_path: Path | None = None,
     ) -> None:
         """Raise SealedHoldoutViolationError if this dataset/holdout window was already consumed."""
@@ -417,59 +492,55 @@ class SealedHoldoutGuard:
                 "Cannot consume Sealed Holdout without allow_final_unlock=True."
             )
 
-        target = registry_path if registry_path is not None else self._policy.registry_path
-        if target is None:
-            raise SealedHoldoutViolationError(
-                "Sealed Holdout final unlock requires a concrete registry_path to record one-shot "
-                "consumption."
-            )
-        if not target.exists():
-            return
-        raw = json.loads(target.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict) or not isinstance(raw.get("consumptions"), list):
-            return
-        for rec in raw["consumptions"]:
-            if not isinstance(rec, dict):
+        for target in self._registry_targets(store=store, registry_path=registry_path):
+            if not target.exists():
                 continue
-            if (
-                rec.get("dataset_hash") == fingerprint.dataset_hash
-                and rec.get("holdout_start_utc") == fingerprint.holdout_start_utc
-                and rec.get("holdout_end_utc") == fingerprint.holdout_end_utc
-            ):
-                raise SealedHoldoutViolationError(
-                    "Sealed Holdout has already been consumed for this dataset and window "
-                    f"[{fingerprint.holdout_start_utc} .. {fingerprint.holdout_end_utc}] "
-                    f"(prior protocol_hash={rec.get('protocol_hash')}, "
-                    f"executed_at={rec.get('executed_at_utc')})."
-                )
+            raw = json.loads(target.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or not isinstance(raw.get("consumptions"), list):
+                continue
+            for rec in raw["consumptions"]:
+                if not isinstance(rec, dict):
+                    continue
+                if (
+                    rec.get("dataset_hash") == fingerprint.dataset_hash
+                    and rec.get("holdout_start_utc") == fingerprint.holdout_start_utc
+                    and rec.get("holdout_end_utc") == fingerprint.holdout_end_utc
+                ):
+                    raise SealedHoldoutViolationError(
+                        "Sealed Holdout has already been consumed for this dataset and window "
+                        f"[{fingerprint.holdout_start_utc} .. {fingerprint.holdout_end_utc}] "
+                        f"(prior protocol_hash={rec.get('protocol_hash')}, "
+                        f"executed_at={rec.get('executed_at_utc')}, ledger={target})."
+                    )
 
     def consume_final_unlock(
         self,
         fingerprint: ProtocolFingerprint,
         *,
+        store: ParquetMarketStore | None = None,
         registry_path: Path | None = None,
     ) -> Path:
         """Enforce one-shot Sealed Holdout execution and atomically persist its fingerprint."""
-        self.verify_not_consumed(fingerprint, registry_path=registry_path)
+        self.verify_not_consumed(fingerprint, store=store, registry_path=registry_path)
+        targets = self._registry_targets(store=store, registry_path=registry_path)
 
-        target = registry_path if registry_path is not None else self._policy.registry_path
-        assert target is not None
-
-        existing_records: list[dict[str, Any]] = []
-        if target.exists():
-            raw = json.loads(target.read_text(encoding="utf-8"))
-            if isinstance(raw, dict) and isinstance(raw.get("consumptions"), list):
-                existing_records = [item for item in raw["consumptions"] if isinstance(item, dict)]
-
-        updated_payload = {
-            "schema_version": HOLDOUT_LEDGER_SCHEMA_VERSION,
-            "consumptions": [*existing_records, fingerprint.to_dict()],
-        }
         pending: list[tuple[Path, Path]] = []
         try:
-            pending.append((write_temp_json(updated_payload, target), target))
+            for target in targets:
+                existing_records: list[dict[str, Any]] = []
+                if target.exists():
+                    raw = json.loads(target.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict) and isinstance(raw.get("consumptions"), list):
+                        existing_records = [
+                            item for item in raw["consumptions"] if isinstance(item, dict)
+                        ]
+                updated_payload = {
+                    "schema_version": HOLDOUT_LEDGER_SCHEMA_VERSION,
+                    "consumptions": [*existing_records, fingerprint.to_dict()],
+                }
+                pending.append((write_temp_json(updated_payload, target), target))
             commit_pending_files(pending)
         except Exception:
             rollback_pending_files(pending)
             raise
-        return target
+        return targets[-1]

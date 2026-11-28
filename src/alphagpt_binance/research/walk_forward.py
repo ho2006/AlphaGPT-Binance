@@ -37,6 +37,7 @@ from alphagpt_binance.factors import (
     FactorPanel,
     FactorSpec,
     evaluate_factor_catalog,
+    format_factor,
     get_seed_factors,
     load_factor_panel,
 )
@@ -62,7 +63,7 @@ from alphagpt_binance.research.holdout import (
     add_utc_months,
     format_utc_ms,
 )
-from alphagpt_binance.runtime.clock import ensure_utc, to_utc_ms
+from alphagpt_binance.runtime.clock import Clock, ensure_utc, to_utc_ms
 
 WindowMode = Literal["expanding", "rolling"]
 
@@ -291,6 +292,83 @@ class LoadedMarketContext:
     universe: UniverseResult | None
 
 
+@dataclass(frozen=True, slots=True)
+class BarMatrices:
+    """Bundled OHLCV and mark-price matrices for bar-by-bar Broker replay."""
+
+    symbols: tuple[str, ...]
+    close: npt.NDArray[np.float64]
+    high: npt.NDArray[np.float64]
+    low: npt.NDArray[np.float64]
+    quote_volume: npt.NDArray[np.float64]
+    mark_close: npt.NDArray[np.float64]
+    mark_high: npt.NDArray[np.float64]
+    mark_low: npt.NDArray[np.float64]
+
+    @classmethod
+    def from_panel(cls, panel: FactorPanel) -> BarMatrices:
+        return cls(
+            symbols=panel.symbols,
+            close=panel.get_field("close"),
+            high=panel.get_field("high"),
+            low=panel.get_field("low"),
+            quote_volume=panel.get_field("quote_volume"),
+            mark_close=panel.get_field("mark_close"),
+            mark_high=panel.get_field("mark_high"),
+            mark_low=panel.get_field("mark_low"),
+        )
+
+
+def _build_fold_spec(
+    decision_bars_ms: npt.NDArray[np.int64],
+    *,
+    fold_id: int,
+    test_start_idx: int,
+    test_end_idx: int,
+    window_anchor_dt: datetime,
+    wf_config: WalkForwardConfig,
+    label_horizon_hours: int,
+) -> WalkForwardFoldSpec | None:
+    """Resolve purged+embargoed train indices for a test slice `[test_start_idx, test_end_idx]`."""
+    first_bar_ms = int(decision_bars_ms[0])
+    actual_test_start_ms = int(decision_bars_ms[test_start_idx])
+    actual_test_end_ms = int(decision_bars_ms[test_end_idx])
+
+    horizon_ms = int(label_horizon_hours) * HOUR_MS
+    total_gap_ms = (wf_config.purge_hours + wf_config.embargo_hours) * HOUR_MS
+    embargo_ms = wf_config.embargo_hours * HOUR_MS
+    max_train_bar_ms = min(
+        actual_test_start_ms - total_gap_ms,
+        actual_test_start_ms - embargo_ms - horizon_ms,
+    )
+    if wf_config.window_mode == "rolling":
+        train_start_dt = add_utc_months(window_anchor_dt, -wf_config.train_window_months)
+        train_start_bound_ms = max(first_bar_ms, to_utc_ms(train_start_dt))
+    else:
+        train_start_bound_ms = first_bar_ms
+
+    train_start_idx = int(np.searchsorted(decision_bars_ms, train_start_bound_ms, side="left"))
+    train_end_idx = int(np.searchsorted(decision_bars_ms, max_train_bar_ms, side="right")) - 1
+    if train_end_idx < train_start_idx or train_end_idx >= test_start_idx:
+        return None
+
+    actual_train_end_ms = int(decision_bars_ms[train_end_idx])
+    return WalkForwardFoldSpec(
+        fold_id=fold_id,
+        train_start_idx=train_start_idx,
+        train_end_idx=train_end_idx,
+        test_start_idx=test_start_idx,
+        test_end_idx=test_end_idx,
+        train_start_ms=int(decision_bars_ms[train_start_idx]),
+        train_end_ms=actual_train_end_ms,
+        max_train_label_end_ms=actual_train_end_ms + horizon_ms,
+        purge_hours=wf_config.purge_hours,
+        embargo_hours=wf_config.embargo_hours,
+        test_start_ms=actual_test_start_ms,
+        test_end_ms=actual_test_end_ms,
+    )
+
+
 def build_purged_walk_forward_folds(
     decision_bars_ms: npt.NDArray[np.int64],
     wf_config: WalkForwardConfig,
@@ -309,9 +387,6 @@ def build_purged_walk_forward_folds(
     first_bar_ms = int(decision_bars_ms[0])
     last_bar_ms = int(decision_bars_ms[-1])
     first_dt = datetime.fromtimestamp(first_bar_ms / 1000, tz=UTC)
-    horizon_ms = int(label_horizon_hours) * HOUR_MS
-    total_gap_ms = (wf_config.purge_hours + wf_config.embargo_hours) * HOUR_MS
-    embargo_ms = wf_config.embargo_hours * HOUR_MS
 
     folds: list[WalkForwardFoldSpec] = []
     cur_test_dt = add_utc_months(first_dt, wf_config.train_window_months)
@@ -333,42 +408,17 @@ def build_purged_walk_forward_folds(
             cur_test_dt = next_test_dt
             continue
 
-        actual_test_start_ms = int(decision_bars_ms[test_start_idx])
-        actual_test_end_ms = int(decision_bars_ms[test_end_idx])
-
-        # Enforce both purge+embargo bar cutoff and label-end <= test_start - embargo.
-        max_train_bar_ms = min(
-            actual_test_start_ms - total_gap_ms,
-            actual_test_start_ms - embargo_ms - horizon_ms,
+        spec = _build_fold_spec(
+            decision_bars_ms,
+            fold_id=fold_id,
+            test_start_idx=test_start_idx,
+            test_end_idx=test_end_idx,
+            window_anchor_dt=cur_test_dt,
+            wf_config=wf_config,
+            label_horizon_hours=label_horizon_hours,
         )
-        if wf_config.window_mode == "rolling":
-            train_start_dt = add_utc_months(cur_test_dt, -wf_config.train_window_months)
-            train_start_bound_ms = max(first_bar_ms, to_utc_ms(train_start_dt))
-        else:
-            train_start_bound_ms = first_bar_ms
-
-        train_start_idx = int(np.searchsorted(decision_bars_ms, train_start_bound_ms, side="left"))
-        train_end_idx = int(np.searchsorted(decision_bars_ms, max_train_bar_ms, side="right")) - 1
-
-        if train_end_idx >= train_start_idx and train_end_idx < test_start_idx:
-            actual_train_start_ms = int(decision_bars_ms[train_start_idx])
-            actual_train_end_ms = int(decision_bars_ms[train_end_idx])
-            folds.append(
-                WalkForwardFoldSpec(
-                    fold_id=fold_id,
-                    train_start_idx=train_start_idx,
-                    train_end_idx=train_end_idx,
-                    test_start_idx=test_start_idx,
-                    test_end_idx=test_end_idx,
-                    train_start_ms=actual_train_start_ms,
-                    train_end_ms=actual_train_end_ms,
-                    max_train_label_end_ms=actual_train_end_ms + horizon_ms,
-                    purge_hours=wf_config.purge_hours,
-                    embargo_hours=wf_config.embargo_hours,
-                    test_start_ms=actual_test_start_ms,
-                    test_end_ms=actual_test_end_ms,
-                )
-            )
+        if spec is not None:
+            folds.append(spec)
             fold_id += 1
 
         if test_end_idx >= decision_bars_ms.size - 1:
@@ -398,44 +448,19 @@ def build_sealed_holdout_fold(
         raise ResearchError("No Decision Bars found inside the Sealed Holdout window")
     test_end_idx = int(decision_bars_ms.size) - 1
     actual_test_start_ms = int(decision_bars_ms[test_start_idx])
-    actual_test_end_ms = int(decision_bars_ms[test_end_idx])
-
-    horizon_ms = int(label_horizon_hours) * HOUR_MS
-    total_gap_ms = (wf_config.purge_hours + wf_config.embargo_hours) * HOUR_MS
-    embargo_ms = wf_config.embargo_hours * HOUR_MS
-    max_train_bar_ms = min(
-        actual_test_start_ms - total_gap_ms,
-        actual_test_start_ms - embargo_ms - horizon_ms,
-    )
-    if wf_config.window_mode == "rolling":
-        holdout_dt = datetime.fromtimestamp(actual_test_start_ms / 1000, tz=UTC)
-        train_start_bound_ms = max(
-            int(decision_bars_ms[0]),
-            to_utc_ms(add_utc_months(holdout_dt, -wf_config.train_window_months)),
-        )
-    else:
-        train_start_bound_ms = int(decision_bars_ms[0])
-
-    train_start_idx = int(np.searchsorted(decision_bars_ms, train_start_bound_ms, side="left"))
-    train_end_idx = int(np.searchsorted(decision_bars_ms, max_train_bar_ms, side="right")) - 1
-    if train_end_idx < train_start_idx:
-        raise ResearchError("Insufficient pre-holdout training history before Sealed Holdout")
-
-    actual_train_end_ms = int(decision_bars_ms[train_end_idx])
-    return WalkForwardFoldSpec(
+    anchor_dt = datetime.fromtimestamp(actual_test_start_ms / 1000, tz=UTC)
+    spec = _build_fold_spec(
+        decision_bars_ms,
         fold_id=0,
-        train_start_idx=train_start_idx,
-        train_end_idx=train_end_idx,
         test_start_idx=test_start_idx,
         test_end_idx=test_end_idx,
-        train_start_ms=int(decision_bars_ms[train_start_idx]),
-        train_end_ms=actual_train_end_ms,
-        max_train_label_end_ms=actual_train_end_ms + horizon_ms,
-        purge_hours=wf_config.purge_hours,
-        embargo_hours=wf_config.embargo_hours,
-        test_start_ms=actual_test_start_ms,
-        test_end_ms=actual_test_end_ms,
+        window_anchor_dt=anchor_dt,
+        wf_config=wf_config,
+        label_horizon_hours=label_horizon_hours,
     )
+    if spec is None:
+        raise ResearchError("Insufficient pre-holdout training history before Sealed Holdout")
+    return spec
 
 
 def load_research_market_context(
@@ -533,30 +558,24 @@ def build_portfolio_config_from_fit(
     )
 
 
-def _extract_bar_market_states(
+def extract_bar_market_states(
+    bars: BarMatrices,
     *,
-    panel: FactorPanel,
     t_idx: int,
     bar_ms: int,
-    close_mat: npt.NDArray[np.float64],
-    high_mat: npt.NDArray[np.float64],
-    low_mat: npt.NDArray[np.float64],
-    qvol_mat: npt.NDArray[np.float64],
-    mark_close_mat: npt.NDArray[np.float64],
-    mark_high_mat: npt.NDArray[np.float64],
-    mark_low_mat: npt.NDArray[np.float64],
 ) -> dict[str, BarMarketState]:
+    """Build valid BarMarketState entries for all contracts at row `t_idx`."""
     market_states: dict[str, BarMarketState] = {}
-    for col_idx, sym in enumerate(panel.symbols):
-        c_val = float(close_mat[t_idx, col_idx])
-        mc_val = float(mark_close_mat[t_idx, col_idx])
+    for col_idx, sym in enumerate(bars.symbols):
+        c_val = float(bars.close[t_idx, col_idx])
+        mc_val = float(bars.mark_close[t_idx, col_idx])
         if not (math.isfinite(c_val) and c_val > 0.0 and math.isfinite(mc_val) and mc_val > 0.0):
             continue
-        h_val = float(high_mat[t_idx, col_idx])
-        l_val = float(low_mat[t_idx, col_idx])
-        mh_val = float(mark_high_mat[t_idx, col_idx])
-        ml_val = float(mark_low_mat[t_idx, col_idx])
-        qv_val = float(qvol_mat[t_idx, col_idx])
+        h_val = float(bars.high[t_idx, col_idx])
+        l_val = float(bars.low[t_idx, col_idx])
+        mh_val = float(bars.mark_high[t_idx, col_idx])
+        ml_val = float(bars.mark_low[t_idx, col_idx])
+        qv_val = float(bars.quote_volume[t_idx, col_idx])
         market_states[sym] = BarMarketState(
             decision_bar_ms=bar_ms,
             open_time_ms=bar_ms - HOUR_MS,
@@ -588,17 +607,11 @@ def replay_walk_forward_oos(
         raise ValueError("fold_specs and fold_fits must be non-empty and have identical lengths")
 
     panel = ctx.panel
-    close_mat = panel.get_field("close")
-    high_mat = panel.get_field("high")
-    low_mat = panel.get_field("low")
-    qvol_mat = panel.get_field("quote_volume")
-    mark_close_mat = panel.get_field("mark_close")
-    mark_high_mat = panel.get_field("mark_high")
-    mark_low_mat = panel.get_field("mark_low")
+    bar_matrices = BarMatrices.from_panel(panel)
 
     macro_ref_series = _build_macro_reference_series(
         symbols=panel.symbols,
-        close_matrix=close_mat,
+        close_matrix=bar_matrices.close,
         universe_mask=panel.universe_mask,
         reference_symbol=risk_envelope.macro_offset.reference_symbol,
     )
@@ -635,18 +648,7 @@ def replay_walk_forward_oos(
         last_portfolio_cfg = fold_portfolio_cfg
         engine = FactorPortfolioEngine(fold_portfolio_cfg)
         if latched_kill_switch:
-            # Propagate Kill-Switch latch across fold transitions so killed accounts stay flat.
-            engine.decide_bar(
-                decision_bar_ms=fold_spec.test_start_ms,
-                symbols=panel.symbols,
-                universe_mask=np.zeros(len(panel.symbols), dtype=bool),
-                factor_values={
-                    fname: np.full(len(panel.symbols), np.nan, dtype=np.float64)
-                    for fname in fold_portfolio_cfg.factor_names
-                },
-                current_exposures=np.zeros(len(panel.symbols), dtype=np.float64),
-                drawdown=risk_envelope.drawdown_kill_threshold,
-            )
+            engine.latch_kill_switch()
 
         fold_equity_start = broker.get_account_snapshot().equity
         fold_peak_equity = fold_equity_start
@@ -664,17 +666,10 @@ def replay_walk_forward_oos(
             is_fold_start = t_idx == fold_spec.test_start_idx
             fold_bar_count += 1
 
-            market_states = _extract_bar_market_states(
-                panel=panel,
+            market_states = extract_bar_market_states(
+                bar_matrices,
                 t_idx=t_idx,
                 bar_ms=bar_ms,
-                close_mat=close_mat,
-                high_mat=high_mat,
-                low_mat=low_mat,
-                qvol_mat=qvol_mat,
-                mark_close_mat=mark_close_mat,
-                mark_high_mat=mark_high_mat,
-                mark_low_mat=mark_low_mat,
             )
             broker.advance_bar(bar_ms, market_states)
 
@@ -933,8 +928,13 @@ def run_purged_walk_forward(
     config: ResearchConfig,
     *,
     factor_specs: Sequence[FactorSpec] | None = None,
+    clock: Clock | None = None,
 ) -> WalkForwardReplayOutput:
-    """Run guarded Purged Walk-Forward (or single Sealed Holdout fold when unlocked)."""
+    """Run guarded Purged Walk-Forward (or one-shot Sealed Holdout fold when unlocked)."""
+    active_factors = tuple(factor_specs) if factor_specs is not None else get_seed_factors()
+    if not active_factors:
+        raise ValueError("factor_specs must contain at least one FactorSpec")
+
     guard = SealedHoldoutGuard(config.holdout)
     bounds = guard.inspect_bounds(store)
     resolved_start, resolved_end = guard.resolve_window(
@@ -942,11 +942,22 @@ def run_purged_walk_forward(
         start_utc=config.start_utc,
         end_utc=config.end_utc,
     )
-    guarded_store = guard.guard_store(store, bounds)
-    active_factors = tuple(factor_specs) if factor_specs is not None else get_seed_factors()
-    if not active_factors:
-        raise ValueError("factor_specs must contain at least one FactorSpec")
 
+    fingerprint = None
+    if config.holdout.allow_final_unlock:
+        factor_expressions = tuple(
+            f"{spec.name}={format_factor(spec.expr)}" for spec in active_factors
+        )
+        fingerprint = guard.build_protocol_fingerprint(
+            store=store,
+            bounds=bounds,
+            config_payload=config.to_dict(),
+            factor_expressions=factor_expressions,
+            clock=clock,
+        )
+        guard.verify_not_consumed(fingerprint, store=store)
+
+    guarded_store = guard.guard_store(store, bounds)
     ctx = load_research_market_context(
         guarded_store,
         factor_specs=active_factors,
@@ -991,6 +1002,9 @@ def run_purged_walk_forward(
         rebalance_cadence_hours=config.rebalance_cadence_hours,
         record_attribution=True,
     )
+
+    if config.holdout.allow_final_unlock and fingerprint is not None:
+        guard.consume_final_unlock(fingerprint, store=store)
 
     return WalkForwardReplayOutput(
         folds=fold_results,
