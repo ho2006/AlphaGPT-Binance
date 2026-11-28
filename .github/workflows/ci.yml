@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "refactor/**"
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  pure-cpu:
+    name: Pure-CPU (${{ matrix.os }}, Python 3.13)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: "pip"
+
+      - name: Install pure-CPU core and dev dependencies (official PyPI)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Verify dependency integrity
+        run: python -m pip check
+
+      - name: Lint and format check
+        run: |
+          python -m ruff check src tests
+          python -m ruff format --check src tests
+
+      - name: Type check
+        run: python -m mypy src tests
+
+      - name: Run test suite
+        run: python -m pytest
+
+      - name: Verify CLI health endpoint
+        run: python -m alphagpt_binance health --json
