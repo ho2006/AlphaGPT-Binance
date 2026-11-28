@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import platform
 import sys
 from collections.abc import Sequence
 from contextlib import redirect_stderr, redirect_stdout
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import TextIO
 
 from alphagpt_binance import __version__
+from alphagpt_binance.research import research_dependencies_available
 from alphagpt_binance.runtime import Clock, HttpTransport, HttpxTransport, SystemClock
 
 COMMAND_NAMES: tuple[str, ...] = (
@@ -39,6 +39,19 @@ class RuntimeContext:
 
     clock: Clock
     http: HttpTransport
+
+
+@dataclass(frozen=True, slots=True)
+class HealthStatus:
+    """Typed runtime health snapshot emitted by `health`."""
+
+    status: str
+    version: str
+    python: str
+    runtime_mode: str
+    research_extra_available: bool
+    timestamp_utc: str
+    commands: tuple[str, ...]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -75,11 +88,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers.add_parser(
         "research",
-        help="Run Purged Walk-Forward validation, Baseline Suite benchmarks, and Factor discovery.",
+        help="Run Purged Walk-Forward validation, Baseline Suite evaluation, and Factor discovery.",
     )
     subparsers.add_parser(
         "backtest",
-        help="Run standalone compounding BacktestBroker simulation for a Factor Portfolio.",
+        help="Run standalone compounding BacktestBroker historical replay for a Factor Portfolio.",
     )
 
     trade_parser = subparsers.add_parser(
@@ -101,29 +114,29 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _health_payload(context: RuntimeContext) -> dict[str, object]:
+def _collect_health(context: RuntimeContext) -> HealthStatus:
     timestamp_utc = context.clock.now_utc().isoformat().replace("+00:00", "Z")
-    return {
-        "status": "ok",
-        "version": __version__,
-        "python": platform.python_version(),
-        "runtime_mode": "pure-cpu",
-        "research_extra_available": importlib.util.find_spec("torch") is not None,
-        "timestamp_utc": timestamp_utc,
-        "commands": list(COMMAND_NAMES),
-    }
+    return HealthStatus(
+        status="ok",
+        version=__version__,
+        python=platform.python_version(),
+        runtime_mode="pure-cpu",
+        research_extra_available=research_dependencies_available(),
+        timestamp_utc=timestamp_utc,
+        commands=COMMAND_NAMES,
+    )
 
 
 def _handle_health(context: RuntimeContext, *, as_json: bool, out: TextIO) -> int:
-    payload = _health_payload(context)
+    health = _collect_health(context)
     if as_json:
-        out.write(json.dumps(payload, indent=2) + "\n")
+        out.write(json.dumps(asdict(health), indent=2) + "\n")
     else:
-        research_state = "available" if payload["research_extra_available"] else "not installed"
+        research_state = "available" if health.research_extra_available else "not installed"
         out.write(
-            f"alphagpt-binance {payload['version']} | status={payload['status']} | "
-            f"runtime={payload['runtime_mode']} | python={payload['python']} | "
-            f"research-extra={research_state} | utc={payload['timestamp_utc']}\n"
+            f"alphagpt-binance {health.version} | status={health.status} | "
+            f"runtime={health.runtime_mode} | python={health.python} | "
+            f"research-extra={research_state} | utc={health.timestamp_utc}\n"
         )
     return 0
 

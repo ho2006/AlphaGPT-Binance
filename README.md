@@ -40,10 +40,12 @@ python3.13 -m venv .venv
 
 ### Optional CUDA Research Extra (Local NVIDIA GPU)
 
-Install the matching PyTorch CUDA wheel first, then install the `[research]` extra:
+On Windows, default PyPI distributes CPU-only PyTorch wheels. Install the CUDA-enabled PyTorch wheel from the official PyTorch CUDA index first (for example `cu128` or `cu130` for RTX 50-series GPUs), then install the `[research]` extra:
 
 ```powershell
+.\.venv\Scripts\python.exe -m pip install torch --index-url https://download.pytorch.org/whl/cu128
 .\.venv\Scripts\python.exe -m pip install -e ".[research,dev]"
+.\.venv\Scripts\python.exe -c "import torch; assert torch.cuda.is_available(); print(torch.cuda.get_device_name())"
 ```
 
 Local market data caches (`/data/`), runtime SQLite ledgers (`/.runtime/`, `/state/`, `*.sqlite3`), and experiment artifacts (`/artifacts/`, `/outputs/`, `/runs/`) are excluded from version control via `.gitignore`.

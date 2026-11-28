@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import subprocess
 import sys
 import tomllib
@@ -43,7 +44,14 @@ def test_research_module_gates_optional_cuda_dependencies(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     research = importlib.import_module("alphagpt_binance.research")
-    monkeypatch.setattr(research, "research_dependencies_available", lambda: False)
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name: object() if name == "torch" else None,
+    )
+
+    assert research.research_dependencies_available() is False
+    assert research.missing_research_dependencies() == ("scipy", "sklearn")
 
     with pytest.raises(RuntimeError, match=r"\[research\]"):
         research.require_research_dependencies()

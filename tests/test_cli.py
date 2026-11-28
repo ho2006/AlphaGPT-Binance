@@ -32,7 +32,10 @@ def test_cli_version_flag_outputs_package_version() -> None:
     assert stdout.getvalue().strip() == f"alphagpt-binance {__version__}"
 
 
-def test_cli_health_json_uses_injected_clock_and_reports_pure_cpu_runtime() -> None:
+def test_cli_health_json_uses_injected_clock_and_reports_pure_cpu_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "torch", None)
     stdout = io.StringIO()
     stderr = io.StringIO()
     exit_code = run_cli(["health", "--json"], context=_test_context(), stdout=stdout, stderr=stderr)
@@ -128,7 +131,7 @@ def test_cli_module_entry_point_runs_in_clean_subprocess() -> None:
     assert payload["status"] == "ok"
     assert payload["version"] == __version__
     assert payload["runtime_mode"] == "pure-cpu"
-    assert payload["research_extra_available"] is False
+    assert isinstance(payload["research_extra_available"], bool)
 
 
 def test_runtime_context_uses_provided_http_transport_without_touching_network() -> None:

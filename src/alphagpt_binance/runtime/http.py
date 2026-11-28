@@ -7,13 +7,13 @@ import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType, TracebackType
-from typing import Any, Literal, Protocol, Self
+from typing import Any, Literal, Protocol, Self, get_args
 from urllib.parse import urlsplit
 
 import httpx
 
 HttpMethod = Literal["GET", "POST", "PUT", "DELETE"]
-_ALLOWED_METHODS: frozenset[str] = frozenset({"GET", "POST", "PUT", "DELETE"})
+_ALLOWED_METHODS: frozenset[str] = frozenset(get_args(HttpMethod))
 
 
 class HttpTransportError(RuntimeError):
