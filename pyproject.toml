@@ -54,5 +54,5 @@ warn_unreachable = true
 mypy_path = "src"
 
 [[tool.mypy.overrides]]
-module = ["pandas", "pandas.*", "pyarrow", "pyarrow.*"]
+module = ["pandas", "pandas.*", "pyarrow", "pyarrow.*", "torch", "torch.*"]
 ignore_missing_imports = true
