@@ -25,7 +25,7 @@ from alphagpt_binance.execution.backtest_runner import (
     BacktestResult,
     _build_macro_reference_series,
 )
-from alphagpt_binance.factors import FactorSpec, format_factor, get_seed_factors
+from alphagpt_binance.factors import CANONICAL_FIELDS, FactorSpec, format_factor, get_seed_factors
 from alphagpt_binance.portfolio import FactorPortfolioConfig
 from alphagpt_binance.research.baselines import (
     BASELINE_NAMES,
@@ -43,6 +43,11 @@ from alphagpt_binance.research.diagnostics import (
     compute_yearly_breakdown,
     extract_daily_returns,
 )
+from alphagpt_binance.research.discovery import (
+    DiscoveryReportSummary,
+    FoldDiscoverySummary,
+    build_discovery_report_summary,
+)
 from alphagpt_binance.research.holdout import (
     HoldoutBounds,
     ProtocolFingerprint,
@@ -55,6 +60,7 @@ from alphagpt_binance.research.walk_forward import (
     WalkForwardFoldSpec,
     build_purged_walk_forward_folds,
     build_sealed_holdout_fold,
+    discover_and_fit_walk_forward_folds,
     fit_walk_forward_folds,
     load_research_market_context,
     replay_walk_forward_oos,
@@ -188,6 +194,7 @@ class ResearchResult:
     yearly_breakdown: tuple[YearlyBreakdownRow, ...]
     regime_breakdown: tuple[RegimeBreakdownRow, ...]
     factor_attribution: tuple[FactorMarginalAttributionRow, ...]
+    discovery: DiscoveryReportSummary | None = None
 
     def to_report_dict(self) -> dict[str, Any]:
         """Return a complete, deterministic, JSON-serializable structured research digest."""
@@ -217,6 +224,7 @@ class ResearchResult:
             "yearly_breakdown": [row.to_dict() for row in self.yearly_breakdown],
             "regime_breakdown": [row.to_dict() for row in self.regime_breakdown],
             "factor_attribution": [row.to_dict() for row in self.factor_attribution],
+            "discovery": self.discovery.to_dict() if self.discovery is not None else None,
         }
 
     def format_text_report(self) -> str:
@@ -280,6 +288,20 @@ class ResearchResult:
                 for row in self.factor_attribution[:5]
             ]
             lines.append("Top Factor Attribution: " + ", ".join(top_parts))
+        if self.discovery is not None:
+            d = self.discovery
+            lines.append(
+                f"Factor Discovery [{d.backend_used}, seed={d.seed}]: "
+                f"Trials={d.total_trials_evaluated} (Unique={d.unique_candidate_expressions}, "
+                f"DSR N={d.effective_trials_for_dsr}) | "
+                f"Promoted={len(d.promoted_factors)} | Max|rho|<{d.max_pairwise_spearman:.2f}"
+            )
+            for pitem in d.promoted_factors[:5]:
+                lines.append(
+                    f"  - {pitem.name} [{pitem.source}, d={pitem.depth}]: "
+                    f"{pitem.expression} (IC={pitem.mean_train_ic:+.4f}, "
+                    f"ICIR={pitem.mean_train_icir:+.3f})"
+                )
         return "\n".join(lines) + "\n"
 
     def format_markdown_report(self) -> str:
@@ -499,6 +521,70 @@ class ResearchResult:
                 f"{frow.exposure_share:.1%} | {frow.gross_marginal_return:+.2%} | "
                 f"{frow.net_marginal_return_est:+.2%} |"
             )
+
+        if self.discovery is not None:
+            d = self.discovery
+            lines.extend(
+                [
+                    "",
+                    "## Symbolic Factor Discovery & Orthogonal Admission Gate",
+                    "",
+                    "| Field | Value |",
+                    "| --- | --- |",
+                    f"| Batch Evaluation Backend | `{d.backend_used}` |",
+                    f"| Deterministic Seed | `{d.seed}` |",
+                    f"| Max AST Depth | `{d.max_depth}` |",
+                    (
+                        f"| Orthogonal Gate Threshold | "
+                        f"`|Spearman rho| < {d.max_pairwise_spearman:.2f}` |"
+                    ),
+                    f"| Total Candidate Evaluations (All Folds) | {d.total_trials_evaluated} |",
+                    f"| Unique Candidate Expressions | {d.unique_candidate_expressions} |",
+                    f"| Effective Trials Reported to DSR | {d.effective_trials_for_dsr} |",
+                    f"| Promoted Unique Factors | {len(d.promoted_factors)} |",
+                    "",
+                    "### Promoted Factor Expressions & Train/OOS Diagnostics",
+                    "",
+                    (
+                        "| Factor | Source | Depth | Folds | Mean Train IC | Mean Train ICIR | "
+                        "Sign Consistency | Mean Turnover | Gross Marginal Return | Formula |"
+                    ),
+                    "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+                ]
+            )
+            for pitem in d.promoted_factors:
+                lines.append(
+                    f"| `{pitem.name}` | `{pitem.source}` | {pitem.depth} | "
+                    f"{pitem.folds_promoted} | {pitem.mean_train_ic:+.4f} | "
+                    f"{pitem.mean_train_icir:+.3f} | {pitem.mean_subperiod_consistency:.1%} | "
+                    f"{pitem.mean_factor_turnover:.3f} | {pitem.gross_marginal_return:+.2%} | "
+                    f"`{pitem.expression}` |"
+                )
+
+            lines.extend(
+                [
+                    "",
+                    "### Per-Fold Discovery & Orthogonal Gate Summary",
+                    "",
+                    (
+                        "| Fold | Evaluated | Strict Gate Passed | Admitted | "
+                        "Max Pairwise `|rho|` | Rejections |"
+                    ),
+                    "| ---: | ---: | ---: | ---: | ---: | --- |",
+                ]
+            )
+            for fdisc in d.fold_summaries:
+                rej_str = (
+                    ", ".join(f"{k}={v}" for k, v in sorted(fdisc.rejection_counts.items()))
+                    if fdisc.rejection_counts
+                    else "none"
+                )
+                lines.append(
+                    f"| {fdisc.fold_id} | {fdisc.total_candidates_evaluated} | "
+                    f"{fdisc.strict_gate_passed_count} | {len(fdisc.admitted_factors)} | "
+                    f"{fdisc.max_admitted_pairwise_spearman:.3f} | {rej_str} |"
+                )
+
         lines.append("")
         return "\n".join(lines)
 
@@ -556,6 +642,8 @@ class ResearchResult:
             "walk_forward_folds": root / "walk_forward_folds.parquet",
             "locked_portfolio": root / "locked_portfolio.json",
         }
+        if self.discovery is not None:
+            targets["discovered_factors"] = root / "discovered_factors.json"
         pending: list[tuple[Path, Path]] = []
         try:
             parquet_jobs: tuple[tuple[str, pd.DataFrame, pa.Schema], ...] = (
@@ -570,6 +658,13 @@ class ResearchResult:
             pending.append(
                 (write_temp_json(self.to_report_dict(), targets["metrics"]), targets["metrics"])
             )
+            if self.discovery is not None:
+                pending.append(
+                    (
+                        write_temp_json(self.discovery.to_dict(), targets["discovered_factors"]),
+                        targets["discovered_factors"],
+                    )
+                )
             pending.append(
                 (
                     _write_temp_text(self.format_markdown_report(), targets["report"]),
@@ -624,10 +719,18 @@ def run_research(
 
     guarded_store = guard.guard_store(store, bounds)
     seed_baseline_specs = get_seed_factors()
+    extra_fields: tuple[str, ...] = ()
+    if config.discovery is not None:
+        extra_fields = (
+            config.discovery.candidate_fields
+            if config.discovery.candidate_fields is not None
+            else tuple(sorted(CANONICAL_FIELDS))
+        )
     ctx = load_research_market_context(
         guarded_store,
         factor_specs=active_factors,
         extra_factor_specs=seed_baseline_specs,
+        extra_fields=extra_fields,
         universe_config=config.universe_config,
         use_dynamic_universe=config.use_dynamic_universe,
         start_utc=resolved_start,
@@ -650,14 +753,26 @@ def run_research(
             label_horizon_hours=config.combiner.label_horizon_hours,
         )
 
-    fold_fits = fit_walk_forward_folds(
-        ctx=ctx,
-        fold_specs=fold_specs,
-        combiner_config=config.combiner,
-        sample_stride=config.rebalance_cadence_hours,
-    )
+    fold_factor_specs: tuple[tuple[FactorSpec, ...], ...] | None = None
+    fold_discoveries: tuple[FoldDiscoverySummary, ...] | None = None
+    if config.discovery is not None:
+        ctx, fold_fits, fold_factor_specs, fold_discoveries = discover_and_fit_walk_forward_folds(
+            ctx=ctx,
+            fold_specs=fold_specs,
+            discovery_config=config.discovery,
+            combiner_config=config.combiner,
+            sample_stride=config.rebalance_cadence_hours,
+        )
+        portfolio_name = f"wf_disc_{config.combiner.method}_{config.rebalance_cadence_hours}h"
+    else:
+        fold_fits = fit_walk_forward_folds(
+            ctx=ctx,
+            fold_specs=fold_specs,
+            combiner_config=config.combiner,
+            sample_stride=config.rebalance_cadence_hours,
+        )
+        portfolio_name = f"wf_{config.combiner.method}_{config.rebalance_cadence_hours}h"
 
-    portfolio_name = f"wf_{config.combiner.method}_{config.rebalance_cadence_hours}h"
     candidate_bt, fold_results, locked_portfolio = replay_walk_forward_oos(
         ctx=ctx,
         fold_specs=fold_specs,
@@ -668,6 +783,8 @@ def run_research(
         initial_equity=config.initial_equity,
         rebalance_cadence_hours=config.rebalance_cadence_hours,
         record_attribution=True,
+        fold_factor_specs=fold_factor_specs,
+        fold_discoveries=fold_discoveries,
     )
 
     oos_start_idx = fold_specs[0].test_start_idx
@@ -703,6 +820,7 @@ def run_research(
             initial_equity=config.initial_equity,
             rebalance_cadence_hours=config.rebalance_cadence_hours,
             record_attribution=False,
+            fold_factor_specs=fold_factor_specs,
         )
         key = f"{mult:g}"
         cost_stress[key] = CostStressEntry(
@@ -723,6 +841,7 @@ def run_research(
                 fold_specs=fold_specs,
                 combiner_config=config.combiner,
                 sample_stride=cadence,
+                fold_factor_specs=fold_factor_specs,
             )
             cad_bt, _cf, _ccfg = replay_walk_forward_oos(
                 ctx=ctx,
@@ -734,6 +853,7 @@ def run_research(
                 initial_equity=config.initial_equity,
                 rebalance_cadence_hours=cadence,
                 record_attribution=False,
+                fold_factor_specs=fold_factor_specs,
             )
             cadence_metrics = cad_bt.metrics
         cadence_comparison[str(cadence)] = CadenceComparisonEntry(
@@ -742,13 +862,37 @@ def run_research(
         )
 
     # Statistical & attribution diagnostics.
+    factor_attribution = compute_factor_marginal_attribution(
+        attribution_frame=candidate_bt.attribution_frame,
+        panel=ctx.panel,
+        funding_schedule=ctx.funding_schedule,
+        fold_fits=fold_fits,
+        equity_curve=candidate_bt.equity_curve,
+        initial_equity=config.initial_equity,
+    )
+
+    discovery_summary: DiscoveryReportSummary | None = None
+    if config.discovery is not None and fold_discoveries is not None:
+        attr_map = {
+            row.factor_name: (row.gross_marginal_return, row.net_marginal_return_est)
+            for row in factor_attribution
+        }
+        discovery_summary = build_discovery_report_summary(
+            config=config.discovery,
+            fold_discoveries=fold_discoveries,
+            factor_attribution_map=attr_map,
+        )
+
     daily_rets = extract_daily_returns(
         candidate_bt.equity_curve,
         initial_equity=config.initial_equity,
     )
-    effective_trials = (
-        config.trial_count if config.trial_count is not None else max(1, len(active_factors))
-    )
+    if config.trial_count is not None:
+        effective_trials = config.trial_count
+    elif discovery_summary is not None:
+        effective_trials = discovery_summary.effective_trials_for_dsr
+    else:
+        effective_trials = max(1, len(active_factors))
     dsr = compute_deflated_sharpe_ratio(daily_rets, n_trials=effective_trials)
 
     yearly_breakdown = compute_yearly_breakdown(
@@ -766,14 +910,6 @@ def run_research(
         candidate_bt.equity_curve,
         reference_prices=ref_prices,
         reference_bars_ms=ctx.panel.decision_bars_ms,
-        initial_equity=config.initial_equity,
-    )
-    factor_attribution = compute_factor_marginal_attribution(
-        attribution_frame=candidate_bt.attribution_frame,
-        panel=ctx.panel,
-        funding_schedule=ctx.funding_schedule,
-        fold_fits=fold_fits,
-        equity_curve=candidate_bt.equity_curve,
         initial_equity=config.initial_equity,
     )
 
@@ -795,4 +931,5 @@ def run_research(
         yearly_breakdown=yearly_breakdown,
         regime_breakdown=regime_breakdown,
         factor_attribution=factor_attribution,
+        discovery=discovery_summary,
     )
