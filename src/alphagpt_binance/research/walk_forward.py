@@ -34,6 +34,7 @@ from alphagpt_binance.execution.broker import (
     FundingSettlementInput,
 )
 from alphagpt_binance.factors import (
+    CANONICAL_FIELDS,
     FactorPanel,
     FactorSpec,
     evaluate_factor_catalog,
@@ -54,6 +55,13 @@ from alphagpt_binance.research.combiners import (
     FoldFactorFit,
     compute_forward_net_labels,
     fit_factor_combiner,
+)
+from alphagpt_binance.research.discovery import (
+    FactorDiscoveryConfig,
+    FoldDiscoverySummary,
+    derive_fold_discovery_seed,
+    discover_factors_on_train_window,
+    slice_factor_panel,
 )
 from alphagpt_binance.research.holdout import (
     HoldoutBounds,
@@ -131,6 +139,7 @@ class ResearchConfig:
     trial_count: int | None = None
     start_utc: datetime | None = None
     end_utc: datetime | None = None
+    discovery: FactorDiscoveryConfig | None = None
 
     def __post_init__(self) -> None:
         if self.walk_forward.purge_hours < self.combiner.label_horizon_hours:
@@ -197,6 +206,7 @@ class ResearchConfig:
             "trial_count": self.trial_count,
             "start_utc": self.start_utc.isoformat() if self.start_utc is not None else None,
             "end_utc": self.end_utc.isoformat() if self.end_utc is not None else None,
+            "discovery": self.discovery.to_dict() if self.discovery is not None else None,
         }
 
 
@@ -250,9 +260,11 @@ class WalkForwardFoldResult:
     transition_turnover: float
     transition_fees: float
     transition_slippage: float
+    admitted_factors: tuple[FactorSpec, ...] = ()
+    discovery: FoldDiscoverySummary | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             **self.spec.to_dict(),
             "equity_start": self.equity_start,
             "equity_end": self.equity_end,
@@ -265,6 +277,19 @@ class WalkForwardFoldResult:
             "transition_slippage": self.transition_slippage,
             "fit": self.fit.to_dict(),
         }
+        if self.admitted_factors:
+            payload["admitted_factors"] = [
+                {
+                    "name": spec.name,
+                    "category": spec.category,
+                    "expression": format_factor(spec.expr),
+                    "depth": spec.expr.depth,
+                }
+                for spec in self.admitted_factors
+            ]
+        if self.discovery is not None:
+            payload["discovery"] = self.discovery.to_dict()
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -468,6 +493,7 @@ def load_research_market_context(
     *,
     factor_specs: Sequence[FactorSpec],
     extra_factor_specs: Sequence[FactorSpec] = (),
+    extra_fields: Sequence[str] = (),
     universe_config: UniverseConfig,
     use_dynamic_universe: bool,
     start_utc: datetime | None,
@@ -480,6 +506,7 @@ def load_research_market_context(
     all_specs = tuple(all_specs_map.values())
 
     needed_fields: set[str] = set(_REQUIRED_EXECUTION_FIELDS)
+    needed_fields.update(extra_fields)
     for spec in all_specs:
         _collect_ast_fields(spec.expr, needed_fields)
 
@@ -601,10 +628,16 @@ def replay_walk_forward_oos(
     initial_equity: float,
     rebalance_cadence_hours: int,
     record_attribution: bool = True,
+    fold_factor_specs: Sequence[Sequence[FactorSpec]] | None = None,
+    fold_discoveries: Sequence[FoldDiscoverySummary] | None = None,
 ) -> tuple[BacktestResult, tuple[WalkForwardFoldResult, ...], FactorPortfolioConfig]:
     """Replay sequential OOS folds through ONE continuous BacktestBroker with switching costs."""
     if len(fold_specs) != len(fold_fits) or not fold_specs:
         raise ValueError("fold_specs and fold_fits must be non-empty and have identical lengths")
+    if fold_factor_specs is not None and len(fold_factor_specs) != len(fold_specs):
+        raise ValueError("fold_factor_specs length must match fold_specs length")
+    if fold_discoveries is not None and len(fold_discoveries) != len(fold_specs):
+        raise ValueError("fold_discoveries length must match fold_specs length")
 
     panel = ctx.panel
     bar_matrices = BarMatrices.from_panel(panel)
@@ -637,10 +670,16 @@ def replay_walk_forward_oos(
     fold_results: list[WalkForwardFoldResult] = []
     last_portfolio_cfg: FactorPortfolioConfig | None = None
 
-    for fold_spec, fit in zip(fold_specs, fold_fits, strict=True):
+    for fold_pos, (fold_spec, fit) in enumerate(zip(fold_specs, fold_fits, strict=True)):
+        active_fold_specs = (
+            tuple(fold_factor_specs[fold_pos])
+            if fold_factor_specs is not None
+            else ctx.factor_specs
+        )
+        active_fold_discovery = fold_discoveries[fold_pos] if fold_discoveries is not None else None
         fold_portfolio_cfg = build_portfolio_config_from_fit(
             name=f"{portfolio_name}_fold_{fold_spec.fold_id}",
-            factor_specs=ctx.factor_specs,
+            factor_specs=active_fold_specs,
             fit=fit,
             risk_envelope=risk_envelope,
             rebalance_cadence_hours=rebalance_cadence_hours,
@@ -853,6 +892,8 @@ def replay_walk_forward_oos(
                 transition_turnover=transition_turnover,
                 transition_fees=transition_fees,
                 transition_slippage=transition_slippage,
+                admitted_factors=active_fold_specs,
+                discovery=active_fold_discovery,
             )
         )
 
@@ -893,8 +934,11 @@ def fit_walk_forward_folds(
     fold_specs: Sequence[WalkForwardFoldSpec],
     combiner_config: CombinerConfig,
     sample_stride: int,
+    fold_factor_specs: Sequence[Sequence[FactorSpec]] | None = None,
 ) -> tuple[FoldFactorFit, ...]:
     """Fit the interpretable combiner strictly inside each fold's purged+embargoed train slice."""
+    if fold_factor_specs is not None and len(fold_factor_specs) != len(fold_specs):
+        raise ValueError("fold_factor_specs length must match fold_specs length")
     labels = compute_forward_net_labels(
         ctx.panel,
         ctx.funding_schedule,
@@ -902,11 +946,16 @@ def fit_walk_forward_folds(
     )
     fits: list[FoldFactorFit] = []
     prev_weights: Mapping[str, float] | None = None
-    for spec in fold_specs:
+    for fold_pos, spec in enumerate(fold_specs):
         s_idx = spec.train_start_idx
         e_idx = spec.train_end_idx + 1
+        active_specs = (
+            tuple(fold_factor_specs[fold_pos])
+            if fold_factor_specs is not None
+            else ctx.factor_specs
+        )
         train_factors = {
-            fspec.name: ctx.factor_outputs[fspec.name][s_idx:e_idx] for fspec in ctx.factor_specs
+            fspec.name: ctx.factor_outputs[fspec.name][s_idx:e_idx] for fspec in active_specs
         }
         train_labels = labels.demeaned_labels[s_idx:e_idx]
         train_mask = ctx.panel.universe_mask[s_idx:e_idx]
@@ -921,6 +970,123 @@ def fit_walk_forward_folds(
         fits.append(fit)
         prev_weights = fit.factor_weights
     return tuple(fits)
+
+
+def discover_and_fit_walk_forward_folds(
+    *,
+    ctx: LoadedMarketContext,
+    fold_specs: Sequence[WalkForwardFoldSpec],
+    discovery_config: FactorDiscoveryConfig,
+    combiner_config: CombinerConfig,
+    sample_stride: int,
+) -> tuple[
+    LoadedMarketContext,
+    tuple[FoldFactorFit, ...],
+    tuple[tuple[FactorSpec, ...], ...],
+    tuple[FoldDiscoverySummary, ...],
+]:
+    """Run train-window-only Factor discovery, orthogonal admission, and combiner fit per fold."""
+    labels = compute_forward_net_labels(
+        ctx.panel,
+        ctx.funding_schedule,
+        horizon_hours=combiner_config.label_horizon_hours,
+    )
+    fits: list[FoldFactorFit] = []
+    fold_admitted_specs: list[tuple[FactorSpec, ...]] = []
+    fold_discoveries: list[FoldDiscoverySummary] = []
+    all_admitted_by_name: dict[str, FactorSpec] = {}
+    prev_weights: Mapping[str, float] | None = None
+
+    for spec in fold_specs:
+        s_idx = spec.train_start_idx
+        e_idx_incl = spec.train_end_idx
+        # Strictly isolate the training panel: zero validation/test rows enter discovery.
+        train_panel = slice_factor_panel(ctx.panel, start_idx=s_idx, end_idx_incl=e_idx_incl)
+        train_labels = labels.demeaned_labels[s_idx : e_idx_incl + 1]
+        fold_seed = derive_fold_discovery_seed(discovery_config.seed, spec.fold_id)
+        fold_disc_cfg = replace(discovery_config, seed=fold_seed)
+
+        disc_summary = discover_factors_on_train_window(
+            train_panel=train_panel,
+            demeaned_labels=train_labels,
+            config=fold_disc_cfg,
+            seed_factors=ctx.factor_specs,
+            sample_stride=sample_stride,
+            fold_id=spec.fold_id,
+        )
+        if not disc_summary.admitted_factors:
+            raise ResearchError(
+                f"Purged Walk-Forward fold {spec.fold_id} admitted zero Factors under the "
+                "configured discovery admission gate."
+            )
+
+        # Evaluate admitted Factors strictly on the isolated train_panel for combiner fitting.
+        train_factors = evaluate_factor_catalog(disc_summary.admitted_factors, train_panel)
+        fit = fit_factor_combiner(
+            factor_matrices=train_factors,
+            demeaned_labels=train_labels,
+            universe_mask=train_panel.universe_mask,
+            config=combiner_config,
+            prev_weights=prev_weights,
+            sample_stride=sample_stride,
+        )
+        fits.append(fit)
+        fold_admitted_specs.append(disc_summary.admitted_factors)
+        fold_discoveries.append(disc_summary)
+        for fspec in disc_summary.admitted_factors:
+            all_admitted_by_name.setdefault(fspec.name, fspec)
+        prev_weights = fit.factor_weights
+
+    # Causally evaluate any newly admitted Factors on the full panel for pure-CPU OOS replay.
+    new_specs = tuple(
+        fspec for name, fspec in all_admitted_by_name.items() if name not in ctx.factor_outputs
+    )
+    if new_specs:
+        merged_outputs = dict(ctx.factor_outputs)
+        merged_outputs.update(evaluate_factor_catalog(new_specs, ctx.panel))
+        updated_ctx = replace(ctx, factor_outputs=merged_outputs)
+    else:
+        updated_ctx = ctx
+
+    return updated_ctx, tuple(fits), tuple(fold_admitted_specs), tuple(fold_discoveries)
+
+
+def resolve_discovery_extra_fields(config: ResearchConfig) -> tuple[str, ...]:
+    """Return canonical market fields required when Factor discovery is enabled."""
+    if config.discovery is None:
+        return ()
+    if config.discovery.candidate_fields is not None:
+        return config.discovery.candidate_fields
+    return tuple(sorted(CANONICAL_FIELDS))
+
+
+def prepare_walk_forward_folds(
+    *,
+    ctx: LoadedMarketContext,
+    fold_specs: Sequence[WalkForwardFoldSpec],
+    config: ResearchConfig,
+) -> tuple[
+    LoadedMarketContext,
+    tuple[FoldFactorFit, ...],
+    tuple[tuple[FactorSpec, ...], ...] | None,
+    tuple[FoldDiscoverySummary, ...] | None,
+]:
+    """Run either train-only Factor discovery + combiner fit or seed-only combiner fit."""
+    if config.discovery is not None:
+        return discover_and_fit_walk_forward_folds(
+            ctx=ctx,
+            fold_specs=fold_specs,
+            discovery_config=config.discovery,
+            combiner_config=config.combiner,
+            sample_stride=config.rebalance_cadence_hours,
+        )
+    fold_fits = fit_walk_forward_folds(
+        ctx=ctx,
+        fold_specs=fold_specs,
+        combiner_config=config.combiner,
+        sample_stride=config.rebalance_cadence_hours,
+    )
+    return ctx, fold_fits, None, None
 
 
 def run_purged_walk_forward(
@@ -961,6 +1127,7 @@ def run_purged_walk_forward(
     ctx = load_research_market_context(
         guarded_store,
         factor_specs=active_factors,
+        extra_fields=resolve_discovery_extra_fields(config),
         universe_config=config.universe_config,
         use_dynamic_universe=config.use_dynamic_universe,
         start_utc=resolved_start,
@@ -983,11 +1150,10 @@ def run_purged_walk_forward(
             label_horizon_hours=config.combiner.label_horizon_hours,
         )
 
-    fold_fits = fit_walk_forward_folds(
+    ctx, fold_fits, fold_factor_specs, fold_discoveries = prepare_walk_forward_folds(
         ctx=ctx,
         fold_specs=fold_specs,
-        combiner_config=config.combiner,
-        sample_stride=config.rebalance_cadence_hours,
+        config=config,
     )
 
     portfolio_name = f"wf_{config.combiner.method}_{config.rebalance_cadence_hours}h"
@@ -1001,6 +1167,8 @@ def run_purged_walk_forward(
         initial_equity=config.initial_equity,
         rebalance_cadence_hours=config.rebalance_cadence_hours,
         record_attribution=True,
+        fold_factor_specs=fold_factor_specs,
+        fold_discoveries=fold_discoveries,
     )
 
     if config.holdout.allow_final_unlock and fingerprint is not None:

@@ -47,6 +47,8 @@ from alphagpt_binance.portfolio import (
 from alphagpt_binance.research import (
     COMBINER_METHODS,
     CombinerConfig,
+    FactorAdmissionConfig,
+    FactorDiscoveryConfig,
     ResearchConfig,
     ResearchError,
     SealedHoldoutPolicy,
@@ -518,6 +520,104 @@ def build_parser() -> argparse.ArgumentParser:
         help="Effective trial count N for Deflated Sharpe Ratio multiple-testing adjustment.",
     )
     research_parser.add_argument(
+        "--discover",
+        action="store_true",
+        help=(
+            "Enable deterministic evolutionary & systematic AST Factor discovery with "
+            "train-window-only orthogonal admission inside each Purged Walk-Forward fold."
+        ),
+    )
+    research_parser.add_argument(
+        "--discovery-seed",
+        type=int,
+        default=42,
+        help="Deterministic random seed for evolutionary Factor discovery (default: 42).",
+    )
+    research_parser.add_argument(
+        "--discovery-backend",
+        choices=("auto", "cuda", "cpu"),
+        default="auto",
+        help=(
+            "Batch Factor evaluation backend for discovery: auto (CUDA if available, else CPU), "
+            "cuda, or cpu (default: auto)."
+        ),
+    )
+    research_parser.add_argument(
+        "--discovery-population",
+        type=int,
+        default=48,
+        help="Evolutionary GP population size per generation (default: 48).",
+    )
+    research_parser.add_argument(
+        "--discovery-generations",
+        type=int,
+        default=5,
+        help="Number of evolutionary GP generations per Purged Walk-Forward fold (default: 5).",
+    )
+    research_parser.add_argument(
+        "--discovery-min-factors",
+        type=int,
+        default=8,
+        help="Target minimum orthogonal admitted Factors per fold (default: 8).",
+    )
+    research_parser.add_argument(
+        "--discovery-max-factors",
+        type=int,
+        default=20,
+        help="Hard maximum orthogonal admitted Factors per fold (default: 20).",
+    )
+    research_parser.add_argument(
+        "--discovery-max-corr",
+        type=float,
+        default=0.70,
+        help="Greedy orthogonalization pairwise |Spearman rho| ceiling (default: 0.70).",
+    )
+    research_parser.add_argument(
+        "--discovery-min-ic",
+        type=float,
+        default=0.005,
+        help="Single-Factor admission minimum |mean Rank IC| on training data (default: 0.005).",
+    )
+    research_parser.add_argument(
+        "--discovery-min-icir",
+        type=float,
+        default=0.05,
+        help="Single-Factor admission minimum |ICIR| on training data (default: 0.05).",
+    )
+    research_parser.add_argument(
+        "--discovery-min-consistency",
+        type=float,
+        default=0.60,
+        help=(
+            "Minimum cross-subperiod directional sign consistency ratio in [0, 1] (default: 0.60)."
+        ),
+    )
+    research_parser.add_argument(
+        "--discovery-max-turnover",
+        type=float,
+        default=1.50,
+        help="Maximum single-Factor cross-sectional signal turnover gate (default: 1.50).",
+    )
+    research_parser.add_argument(
+        "--discovery-complexity-penalty",
+        type=float,
+        default=0.02,
+        help="Parsimony penalty per AST operator in evolutionary fitness (default: 0.02).",
+    )
+    research_parser.add_argument(
+        "--no-discovery-seeds",
+        action="store_true",
+        help="Exclude curated seed Factors from the joint orthogonal discovery admission pool.",
+    )
+    research_parser.add_argument(
+        "--strict-discovery-gate",
+        action="store_true",
+        help=(
+            "Disable controlled minimum-pool backfill and admit only Factors that pass every "
+            "single-Factor admission gate strictly."
+        ),
+    )
+    research_parser.add_argument(
         "--output-dir",
         default=None,
         help=(
@@ -938,6 +1038,27 @@ def _handle_research(
                 Path(str(args.holdout_registry)) if args.holdout_registry is not None else None
             ),
         )
+        discovery_cfg: FactorDiscoveryConfig | None = None
+        if bool(args.discover):
+            admission_cfg = FactorAdmissionConfig(
+                min_abs_rank_ic=float(args.discovery_min_ic),
+                min_abs_icir=float(args.discovery_min_icir),
+                min_subperiod_sign_consistency=float(args.discovery_min_consistency),
+                max_factor_turnover=float(args.discovery_max_turnover),
+                max_pairwise_spearman=float(args.discovery_max_corr),
+                min_admitted_factors=int(args.discovery_min_factors),
+                max_admitted_factors=int(args.discovery_max_factors),
+                relax_gate_if_below_min=not bool(args.strict_discovery_gate),
+            )
+            discovery_cfg = FactorDiscoveryConfig(
+                seed=int(args.discovery_seed),
+                backend=args.discovery_backend,
+                population_size=int(args.discovery_population),
+                generations=int(args.discovery_generations),
+                complexity_penalty=float(args.discovery_complexity_penalty),
+                include_seed_pool=not bool(args.no_discovery_seeds),
+                admission=admission_cfg,
+            )
         research_cfg = ResearchConfig(
             walk_forward=wf_cfg,
             combiner=combiner_cfg,
@@ -951,6 +1072,7 @@ def _handle_research(
             trial_count=int(args.n_trials) if args.n_trials is not None else None,
             start_utc=start_utc,
             end_utc=end_utc,
+            discovery=discovery_cfg,
         )
         store = ParquetMarketStore(Path(str(args.store)))
         result = run_research(
@@ -978,6 +1100,7 @@ def _handle_research(
         OSError,
         PortfolioError,
         ResearchError,
+        RuntimeError,
         ValueError,
     ) as exc:
         err.write(f"Research run failed: {exc}\n")
