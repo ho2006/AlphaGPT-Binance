@@ -34,6 +34,16 @@ from alphagpt_binance.research.discovery import (
 HOUR_MS = 3_600_000
 
 
+def _hide_torch(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, package=None: None if name == "torch" else real_find_spec(name, package),
+    )
+    monkeypatch.setitem(sys.modules, "torch", None)
+
+
 def _make_synthetic_training_panel_and_labels(
     *,
     t_len: int = 360,
@@ -384,14 +394,7 @@ def test_cuda_backend_fails_with_official_install_hint_when_torch_missing_and_au
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     panel, labels = _make_synthetic_training_panel_and_labels(t_len=160, n_syms=6, seed=19)
-
-    real_find_spec = importlib.util.find_spec
-    monkeypatch.setattr(
-        importlib.util,
-        "find_spec",
-        lambda name, package=None: None if name == "torch" else real_find_spec(name, package),
-    )
-    monkeypatch.setitem(sys.modules, "torch", None)
+    _hide_torch(monkeypatch)
 
     cuda_cfg = FactorDiscoveryConfig(
         seed=11,
@@ -828,6 +831,14 @@ def test_research_cli_with_symbolic_discovery_exports_formulas_dsr_attribution_a
     }
     assert set(payload_a["alpha_vs_baselines"].keys()) == set(payload_a["baselines"].keys())
     assert len(payload_a["factor_attribution"]) >= 8
+    attr_by_name = {row["factor_name"]: row for row in payload_a["factor_attribution"]}
+    for item in promoted:
+        assert "backfill_folds" in item
+        if item["name"] in attr_by_name:
+            # Verify attribution Mean Train IC is not zero-diluted across unpromoted folds.
+            assert attr_by_name[item["name"]]["mean_train_ic"] == pytest.approx(
+                item["mean_train_ic"], abs=1e-6
+            )
 
     # Complete exported artifact package including discovered_factors.json
     for fname in (
@@ -880,14 +891,40 @@ def test_research_cli_with_symbolic_discovery_exports_formulas_dsr_attribution_a
     bt_payload = json.loads(bt_out.getvalue())
     assert bt_payload["metrics"]["decision_bar_count"] > 0
 
-    # CLI reports official PyTorch CUDA install hint if --discovery-backend cuda lacks torch.
-    real_find_spec = importlib.util.find_spec
-    monkeypatch.setattr(
-        importlib.util,
-        "find_spec",
-        lambda name, package=None: None if name == "torch" else real_find_spec(name, package),
+    # --strict-discovery-gate disables backfill and rejects cleanly when no Factor clears high bar.
+    strict_err = io.StringIO()
+    strict_code = run_cli(
+        [
+            "research",
+            "--store",
+            str(store_dir),
+            "--train-months",
+            "3",
+            "--test-months",
+            "2",
+            "--holdout-months",
+            "2",
+            "--no-dynamic-universe",
+            "--discover",
+            "--discovery-backend",
+            "cpu",
+            "--discovery-population",
+            "6",
+            "--discovery-generations",
+            "1",
+            "--discovery-min-ic",
+            "0.99",
+            "--strict-discovery-gate",
+        ],
+        context=_ctx(),
+        stdout=io.StringIO(),
+        stderr=strict_err,
     )
-    monkeypatch.setitem(sys.modules, "torch", None)
+    assert strict_code == 1
+    assert "admitted zero Factors" in strict_err.getvalue()
+
+    # CLI reports official PyTorch CUDA install hint if --discovery-backend cuda lacks torch.
+    _hide_torch(monkeypatch)
     cuda_err = io.StringIO()
     cuda_code = run_cli(
         [

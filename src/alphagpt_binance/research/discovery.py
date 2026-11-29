@@ -10,7 +10,7 @@ import hashlib
 import math
 import random
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Literal
 
 import numpy as np
@@ -35,11 +35,26 @@ from alphagpt_binance.factors.cpu import evaluate_factor_cpu, evaluate_factors_c
 from alphagpt_binance.factors.cuda import cuda_backend_available, evaluate_factors_cuda
 from alphagpt_binance.factors.panel import FactorPanel
 from alphagpt_binance.factors.seeds import get_seed_factors
-from alphagpt_binance.research.combiners import _cross_sectional_zscore_matrix
+from alphagpt_binance.research.combiners import (
+    compute_signal_turnover,
+    cross_sectional_zscore_matrix,
+)
 
 DiscoveryBackend = Literal["auto", "cuda", "cpu"]
 ResolvedBackend = Literal["cuda", "cpu"]
 CandidateSource = Literal["seed", "systematic", "evolutionary"]
+RejectionReason = Literal[
+    "insufficient_observations",
+    "low_abs_rank_ic",
+    "low_abs_icir",
+    "low_subperiod_consistency",
+    "high_turnover",
+    "prefix_invariance_failed",
+    "cuda_cpu_parity_failed",
+    "high_spearman_correlation",
+    "pool_cap_reached",
+]
+CUDA_PARITY_ATOL: float = 1e-10
 
 _UNARY_TS_OPS: tuple[str, ...] = (
     "ts_mean",
@@ -263,11 +278,12 @@ class CandidateFactorRecord:
     n_ic_observations: int
     fitness_score: float
     prefix_invariant: bool | None
+    cuda_cpu_parity_ok: bool | None
     max_corr_with_admitted: float | None
     most_correlated_factor: str | None
     admitted: bool
     relaxed_backfill: bool
-    rejection_reason: str | None
+    rejection_reason: RejectionReason | None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -321,6 +337,7 @@ class PromotedFactorDigest:
     source: CandidateSource
     depth: int
     folds_promoted: int
+    backfill_folds: int
     mean_train_ic: float
     mean_train_icir: float
     mean_subperiod_consistency: float
@@ -491,24 +508,6 @@ def compute_pairwise_spearman(
     return float(np.clip(np.mean(finite), -1.0, 1.0))
 
 
-def _compute_signal_turnover(
-    z_sampled: npt.NDArray[np.float64],
-    sampled_mask: npt.NDArray[np.bool_],
-) -> float:
-    if z_sampled.shape[0] < 2:
-        return 0.0
-    z_prev = z_sampled[:-1]
-    z_cur = z_sampled[1:]
-    pair_valid = sampled_mask[:-1] & sampled_mask[1:] & np.isfinite(z_prev) & np.isfinite(z_cur)
-    pair_counts = np.sum(pair_valid, axis=1)
-    has_pair = pair_counts > 0
-    if not bool(np.any(has_pair)):
-        return 0.0
-    diffs = np.where(pair_valid, np.abs(z_cur - z_prev), 0.0)
-    row_means = np.sum(diffs[has_pair], axis=1) / pair_counts[has_pair].astype(np.float64)
-    return float(np.mean(row_means))
-
-
 def _compute_subperiod_sign_consistency(
     ic_series: npt.NDArray[np.float64],
     *,
@@ -601,7 +600,7 @@ def evaluate_single_factor_gate(
     sampled_labels = demeaned_labels[row_indices]
     sampled_mask = universe_mask[row_indices]
 
-    z_sampled = _cross_sectional_zscore_matrix(sampled_vals, sampled_mask, clip=3.0)
+    z_sampled = cross_sectional_zscore_matrix(sampled_vals, sampled_mask, clip=3.0)
     rhos = _rowwise_spearman_corr(z_sampled, sampled_labels, sampled_mask)
     finite_ics = rhos[np.isfinite(rhos)]
     n_obs = int(finite_ics.size)
@@ -622,9 +621,9 @@ def evaluate_single_factor_gate(
         overall_mean_ic=mean_ic,
         n_subperiods=admission.n_subperiods,
     )
-    turnover = _compute_signal_turnover(z_sampled, sampled_mask)
+    turnover = compute_signal_turnover(z_sampled, sampled_mask)
 
-    rejection: str | None = None
+    rejection: RejectionReason | None = None
     if n_obs < admission.min_ic_observations:
         rejection = "insufficient_observations"
     elif abs(mean_ic) < admission.min_abs_rank_ic:
@@ -662,6 +661,7 @@ def evaluate_single_factor_gate(
         n_ic_observations=n_obs,
         fitness_score=float(fitness),
         prefix_invariant=None,
+        cuda_cpu_parity_ok=None,
         max_corr_with_admitted=None,
         most_correlated_factor=None,
         admitted=False,
@@ -862,17 +862,6 @@ def _generate_systematic_candidates(
     return out
 
 
-def _random_leaf(
-    rng: random.Random,
-    available_fields: tuple[str, ...],
-    *,
-    allow_const: bool = False,
-) -> FactorNode:
-    if allow_const and rng.random() < 0.15:
-        return ConstNode(rng.choice((-1.0, 0.5, 1.0, 2.0)))
-    return FieldNode(rng.choice(available_fields))
-
-
 def _random_tree(
     rng: random.Random,
     available_fields: tuple[str, ...],
@@ -883,7 +872,7 @@ def _random_tree(
 ) -> FactorNode:
     """Generate a valid random causal AST node of exact or bounded depth `<= target_depth`."""
     if target_depth <= 0:
-        return _random_leaf(rng, available_fields, allow_const=False)
+        return FieldNode(rng.choice(available_fields))
 
     if target_depth == 1:
         # Depth-1 operators applied directly to leaves
@@ -1090,11 +1079,38 @@ def _batch_evaluate_expressions(
     return results
 
 
+@dataclass(frozen=True, slots=True)
+class _CandidateProposal:
+    spec: FactorSpec
+    source: CandidateSource
+    generation: int
+
+
 @dataclass(slots=True)
 class _EvaluatedCandidate:
     spec: FactorSpec
     record: CandidateFactorRecord
     sampled_values: npt.NDArray[np.float64]
+
+
+def _wrap_evolutionary_proposals(
+    nodes: Sequence[FactorNode],
+    *,
+    generation: int,
+) -> list[_CandidateProposal]:
+    return [
+        _CandidateProposal(
+            spec=FactorSpec(
+                name=canonical_discovered_factor_name(node),
+                expr=node,
+                category="discovered_evolutionary",
+                description=f"Evolutionary causal Factor (gen {generation}): {format_factor(node)}",
+            ),
+            source="evolutionary",
+            generation=generation,
+        )
+        for node in nodes
+    ]
 
 
 def _candidate_rank_key(item: _EvaluatedCandidate) -> tuple[float, float, float, int, str]:
@@ -1140,46 +1156,46 @@ def discover_factors_on_train_window(
     evaluated_by_expr: dict[str, _EvaluatedCandidate] = {}
 
     def _register_and_evaluate(
-        items: Sequence[tuple[FactorSpec, CandidateSource, int]],
+        proposals: Sequence[_CandidateProposal],
     ) -> list[_EvaluatedCandidate]:
-        pending: list[tuple[FactorSpec, CandidateSource, int]] = []
+        pending: list[_CandidateProposal] = []
         pending_expr_set: set[str] = set()
-        for spec, source, gen in items:
-            if spec.expr.depth > config.max_depth:
+        for prop in proposals:
+            if prop.spec.expr.depth > config.max_depth:
                 continue
-            if not spec.expr.referenced_fields().issubset(train_panel.field_names):
+            if not prop.spec.expr.referenced_fields().issubset(train_panel.field_names):
                 continue
-            expr_str = format_factor(spec.expr)
+            expr_str = format_factor(prop.spec.expr)
             if expr_str in evaluated_by_expr or expr_str in pending_expr_set:
                 continue
             pending_expr_set.add(expr_str)
-            pending.append((spec, source, gen))
+            pending.append(prop)
 
         if not pending:
             return []
 
         arrays = _batch_evaluate_expressions(
-            [item[0].expr for item in pending],
+            [prop.spec.expr for prop in pending],
             train_panel,
             backend=resolved_backend,
             batch_size=config.batch_size,
         )
         added: list[_EvaluatedCandidate] = []
-        for (spec, source, gen), values in zip(pending, arrays, strict=True):
+        for prop, values in zip(pending, arrays, strict=True):
             record = evaluate_single_factor_gate(
-                name=spec.name,
-                expr=spec.expr,
+                name=prop.spec.name,
+                expr=prop.spec.expr,
                 values=values,
                 demeaned_labels=demeaned_labels,
                 universe_mask=train_panel.universe_mask,
                 admission=config.admission,
-                source=source,
-                generation=gen,
+                source=prop.source,
+                generation=prop.generation,
                 complexity_penalty=config.complexity_penalty,
                 sample_stride=sample_stride,
             )
             entry = _EvaluatedCandidate(
-                spec=spec,
+                spec=prop.spec,
                 record=record,
                 sampled_values=np.array(values[row_indices], dtype=np.float64, copy=True),
             )
@@ -1197,7 +1213,9 @@ def discover_factors_on_train_window(
             if spec.expr.depth <= config.max_depth
             and spec.expr.referenced_fields().issubset(train_panel.field_names)
         )
-        _register_and_evaluate([(spec, "seed", 0) for spec in seed_pool])
+        _register_and_evaluate(
+            [_CandidateProposal(spec=spec, source="seed", generation=0) for spec in seed_pool]
+        )
 
     # 2. Systematic AST enumeration (Generation 0)
     if config.include_systematic_search and config.systematic_max_candidates > 0:
@@ -1207,24 +1225,24 @@ def discover_factors_on_train_window(
             max_depth=config.max_depth,
             max_candidates=config.systematic_max_candidates,
         )
-        sys_items: list[tuple[FactorSpec, CandidateSource, int]] = []
+        sys_proposals: list[_CandidateProposal] = []
         for node in sys_nodes:
             expr_str = format_factor(node)
             if expr_str in evaluated_by_expr:
                 continue
-            sys_items.append(
-                (
-                    FactorSpec(
+            sys_proposals.append(
+                _CandidateProposal(
+                    spec=FactorSpec(
                         name=canonical_discovered_factor_name(node),
                         expr=node,
                         category="discovered_systematic",
                         description=f"Systematically enumerated causal Factor: {expr_str}",
                     ),
-                    "systematic",
-                    0,
+                    source="systematic",
+                    generation=0,
                 )
             )
-        _register_and_evaluate(sys_items)
+        _register_and_evaluate(sys_proposals)
 
     # 3. Deterministic seeded Genetic Programming over causal ASTs (Generations 1..G)
     def _build_initial_population() -> list[_EvaluatedCandidate]:
@@ -1247,20 +1265,7 @@ def discover_factors_on_train_window(
             if _is_non_degenerate_ast(node, max_depth=config.max_depth):
                 initial_nodes.append(node)
 
-        gp_items: list[tuple[FactorSpec, CandidateSource, int]] = [
-            (
-                FactorSpec(
-                    name=canonical_discovered_factor_name(node),
-                    expr=node,
-                    category="discovered_evolutionary",
-                    description=f"Evolutionary causal Factor (gen 1): {format_factor(node)}",
-                ),
-                "evolutionary",
-                1,
-            )
-            for node in initial_nodes
-        ]
-        _register_and_evaluate(gp_items)
+        _register_and_evaluate(_wrap_evolutionary_proposals(initial_nodes, generation=1))
         ranked = sorted(evaluated_by_expr.values(), key=_candidate_rank_key, reverse=True)
         return ranked[: config.population_size]
 
@@ -1313,20 +1318,9 @@ def discover_factors_on_train_window(
             if child_node is not None:
                 offspring_nodes.append(child_node)
 
-        offspring_items: list[tuple[FactorSpec, CandidateSource, int]] = [
-            (
-                FactorSpec(
-                    name=canonical_discovered_factor_name(node),
-                    expr=node,
-                    category="discovered_evolutionary",
-                    description=f"Evolutionary causal Factor (gen {gen}): {format_factor(node)}",
-                ),
-                "evolutionary",
-                gen,
-            )
-            for node in offspring_nodes
-        ]
-        newly_evaluated = _register_and_evaluate(offspring_items)
+        newly_evaluated = _register_and_evaluate(
+            _wrap_evolutionary_proposals(offspring_nodes, generation=gen)
+        )
         next_pool_map: dict[str, _EvaluatedCandidate] = {
             item.record.expression: item for item in elites
         }
@@ -1358,8 +1352,10 @@ def discover_factors_on_train_window(
         rec = item.record
         if len(admitted_items) >= cap:
             if not is_backfill:
-                final_records_by_expr[rec.expression] = CandidateFactorRecord(
-                    **{**rec.to_dict(), "admitted": False, "rejection_reason": "pool_cap_reached"}
+                final_records_by_expr[rec.expression] = replace(
+                    rec,
+                    admitted=False,
+                    rejection_reason="pool_cap_reached",
                 )
             return False
 
@@ -1378,32 +1374,52 @@ def discover_factors_on_train_window(
 
         if admitted_items and best_abs_rho >= config.admission.max_pairwise_spearman:
             if not is_backfill:
-                final_records_by_expr[rec.expression] = CandidateFactorRecord(
-                    **{
-                        **rec.to_dict(),
-                        "max_corr_with_admitted": best_abs_rho,
-                        "most_correlated_factor": best_corr_name,
-                        "admitted": False,
-                        "rejection_reason": "high_spearman_correlation",
-                    }
+                final_records_by_expr[rec.expression] = replace(
+                    rec,
+                    max_corr_with_admitted=best_abs_rho,
+                    most_correlated_factor=best_corr_name,
+                    admitted=False,
+                    rejection_reason="high_spearman_correlation",
                 )
             return False
+
+        cpu_full: npt.NDArray[np.float64] | None = None
+        parity_ok: bool | None = None
+        if resolved_backend == "cuda":
+            cpu_full = evaluate_factor_cpu(item.spec.expr, train_panel)
+            parity_ok = bool(
+                np.allclose(
+                    item.sampled_values,
+                    cpu_full[row_indices],
+                    atol=CUDA_PARITY_ATOL,
+                    rtol=0.0,
+                    equal_nan=True,
+                )
+            )
+            if not parity_ok:
+                final_records_by_expr[rec.expression] = replace(
+                    rec,
+                    cuda_cpu_parity_ok=False,
+                    admitted=False,
+                    rejection_reason="cuda_cpu_parity_failed",
+                )
+                return False
 
         prefix_ok: bool | None = None
         if config.verify_prefix_invariance:
             prefix_ok = verify_factor_prefix_invariance(
                 item.spec.expr,
                 train_panel,
+                baseline_output=cpu_full,
                 mutated_pair=prefix_mutated_pair,
             )
             if not prefix_ok:
-                final_records_by_expr[rec.expression] = CandidateFactorRecord(
-                    **{
-                        **rec.to_dict(),
-                        "prefix_invariant": False,
-                        "admitted": False,
-                        "rejection_reason": "prefix_invariance_failed",
-                    }
+                final_records_by_expr[rec.expression] = replace(
+                    rec,
+                    prefix_invariant=False,
+                    cuda_cpu_parity_ok=parity_ok,
+                    admitted=False,
+                    rejection_reason="prefix_invariance_failed",
                 )
                 return False
 
@@ -1411,16 +1427,15 @@ def discover_factors_on_train_window(
             max_admitted_corr = best_abs_rho
 
         admitted_items.append(item)
-        final_records_by_expr[rec.expression] = CandidateFactorRecord(
-            **{
-                **rec.to_dict(),
-                "prefix_invariant": prefix_ok,
-                "max_corr_with_admitted": best_abs_rho if len(admitted_items) > 1 else 0.0,
-                "most_correlated_factor": best_corr_name if len(admitted_items) > 1 else None,
-                "admitted": True,
-                "relaxed_backfill": is_backfill,
-                "rejection_reason": None,
-            }
+        final_records_by_expr[rec.expression] = replace(
+            rec,
+            prefix_invariant=prefix_ok,
+            cuda_cpu_parity_ok=parity_ok,
+            max_corr_with_admitted=best_abs_rho if len(admitted_items) > 1 else 0.0,
+            most_correlated_factor=best_corr_name if len(admitted_items) > 1 else None,
+            admitted=True,
+            relaxed_backfill=is_backfill,
+            rejection_reason=None,
         )
         return True
 
@@ -1438,7 +1453,11 @@ def discover_factors_on_train_window(
         for item in strict_failed:
             if len(admitted_items) >= config.admission.min_admitted_factors:
                 break
-            if item.record.n_ic_observations < 3:
+            # Controlled backfill still enforces hard observation count and turnover ceiling.
+            if (
+                item.record.n_ic_observations < config.admission.min_ic_observations
+                or item.record.factor_turnover > config.admission.max_factor_turnover
+            ):
                 continue
             _try_admit(item, is_backfill=True, cap=config.admission.min_admitted_factors)
 
@@ -1507,6 +1526,7 @@ def build_discovery_report_summary(
                 source=first.source,
                 depth=first.depth,
                 folds_promoted=len(records),
+                backfill_folds=sum(1 for r in records if r.relaxed_backfill),
                 mean_train_ic=float(np.mean([r.mean_rank_ic for r in records])),
                 mean_train_icir=float(np.mean([r.icir for r in records])),
                 mean_subperiod_consistency=float(

@@ -226,7 +226,7 @@ def _spearman_corr_1d(x: npt.NDArray[np.float64], y: npt.NDArray[np.float64]) ->
     return float(np.sum(dx * dy) / denom)
 
 
-def _cross_sectional_zscore_matrix(
+def cross_sectional_zscore_matrix(
     raw: npt.NDArray[np.float64],
     mask: npt.NDArray[np.bool_],
     *,
@@ -250,6 +250,25 @@ def _cross_sectional_zscore_matrix(
     if clip is not None:
         normed = np.where(np.isfinite(normed), np.clip(normed, -clip, clip), np.nan)
     return normed
+
+
+def compute_signal_turnover(
+    z_sampled: npt.NDArray[np.float64],
+    sampled_mask: npt.NDArray[np.bool_],
+) -> float:
+    """Return mean per-step cross-sectional z-score change across consecutive sampled bars."""
+    if z_sampled.shape[0] < 2:
+        return 0.0
+    z_prev = z_sampled[:-1]
+    z_cur = z_sampled[1:]
+    pair_valid = sampled_mask[:-1] & sampled_mask[1:] & np.isfinite(z_prev) & np.isfinite(z_cur)
+    pair_counts = np.sum(pair_valid, axis=1)
+    has_pair = pair_counts > 0
+    if not bool(np.any(has_pair)):
+        return 0.0
+    diffs = np.where(pair_valid, np.abs(z_cur - z_prev), 0.0)
+    row_means = np.sum(diffs[has_pair], axis=1) / pair_counts[has_pair].astype(np.float64)
+    return float(np.mean(row_means))
 
 
 def _soft_threshold(value: float, threshold: float) -> float:
@@ -373,7 +392,7 @@ def fit_factor_combiner(
         raw = factor_matrices[fname]
         if raw.shape != (t_len, n_syms):
             raise ValueError(f"Factor {fname!r} shape {raw.shape} != {(t_len, n_syms)}")
-        z_sampled = _cross_sectional_zscore_matrix(
+        z_sampled = cross_sectional_zscore_matrix(
             raw[row_indices], sampled_mask, clip=config.score_clip
         )
         z_factors.append(z_sampled)
@@ -401,25 +420,7 @@ def fit_factor_combiner(
             icir = 0.0
         factor_mean_ic[fname] = mean_ic
         factor_icir[fname] = icir
-
-        if z_sampled.shape[0] >= 2:
-            z_prev = z_sampled[:-1]
-            z_cur = z_sampled[1:]
-            pair_valid = (
-                sampled_mask[:-1] & sampled_mask[1:] & np.isfinite(z_prev) & np.isfinite(z_cur)
-            )
-            pair_counts = np.sum(pair_valid, axis=1)
-            has_pair = pair_counts > 0
-            if bool(np.any(has_pair)):
-                diffs = np.where(pair_valid, np.abs(z_cur - z_prev), 0.0)
-                row_means = np.sum(diffs[has_pair], axis=1) / pair_counts[has_pair].astype(
-                    np.float64
-                )
-                factor_turnover[fname] = float(np.mean(row_means))
-            else:
-                factor_turnover[fname] = 0.0
-        else:
-            factor_turnover[fname] = 0.0
+        factor_turnover[fname] = compute_signal_turnover(z_sampled, sampled_mask)
 
         finite_vals = z_sampled[sampled_mask & np.isfinite(z_sampled)]
         if finite_vals.size >= 2:

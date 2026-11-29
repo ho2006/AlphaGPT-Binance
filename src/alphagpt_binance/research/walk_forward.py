@@ -1051,6 +1051,44 @@ def discover_and_fit_walk_forward_folds(
     return updated_ctx, tuple(fits), tuple(fold_admitted_specs), tuple(fold_discoveries)
 
 
+def resolve_discovery_extra_fields(config: ResearchConfig) -> tuple[str, ...]:
+    """Return canonical market fields required when Factor discovery is enabled."""
+    if config.discovery is None:
+        return ()
+    if config.discovery.candidate_fields is not None:
+        return config.discovery.candidate_fields
+    return tuple(sorted(CANONICAL_FIELDS))
+
+
+def prepare_walk_forward_folds(
+    *,
+    ctx: LoadedMarketContext,
+    fold_specs: Sequence[WalkForwardFoldSpec],
+    config: ResearchConfig,
+) -> tuple[
+    LoadedMarketContext,
+    tuple[FoldFactorFit, ...],
+    tuple[tuple[FactorSpec, ...], ...] | None,
+    tuple[FoldDiscoverySummary, ...] | None,
+]:
+    """Run either train-only Factor discovery + combiner fit or seed-only combiner fit."""
+    if config.discovery is not None:
+        return discover_and_fit_walk_forward_folds(
+            ctx=ctx,
+            fold_specs=fold_specs,
+            discovery_config=config.discovery,
+            combiner_config=config.combiner,
+            sample_stride=config.rebalance_cadence_hours,
+        )
+    fold_fits = fit_walk_forward_folds(
+        ctx=ctx,
+        fold_specs=fold_specs,
+        combiner_config=config.combiner,
+        sample_stride=config.rebalance_cadence_hours,
+    )
+    return ctx, fold_fits, None, None
+
+
 def run_purged_walk_forward(
     store: ParquetMarketStore,
     config: ResearchConfig,
@@ -1086,17 +1124,10 @@ def run_purged_walk_forward(
         guard.verify_not_consumed(fingerprint, store=store)
 
     guarded_store = guard.guard_store(store, bounds)
-    extra_fields: tuple[str, ...] = ()
-    if config.discovery is not None:
-        extra_fields = (
-            config.discovery.candidate_fields
-            if config.discovery.candidate_fields is not None
-            else tuple(sorted(CANONICAL_FIELDS))
-        )
     ctx = load_research_market_context(
         guarded_store,
         factor_specs=active_factors,
-        extra_fields=extra_fields,
+        extra_fields=resolve_discovery_extra_fields(config),
         universe_config=config.universe_config,
         use_dynamic_universe=config.use_dynamic_universe,
         start_utc=resolved_start,
@@ -1119,23 +1150,11 @@ def run_purged_walk_forward(
             label_horizon_hours=config.combiner.label_horizon_hours,
         )
 
-    fold_factor_specs: tuple[tuple[FactorSpec, ...], ...] | None = None
-    fold_discoveries: tuple[FoldDiscoverySummary, ...] | None = None
-    if config.discovery is not None:
-        ctx, fold_fits, fold_factor_specs, fold_discoveries = discover_and_fit_walk_forward_folds(
-            ctx=ctx,
-            fold_specs=fold_specs,
-            discovery_config=config.discovery,
-            combiner_config=config.combiner,
-            sample_stride=config.rebalance_cadence_hours,
-        )
-    else:
-        fold_fits = fit_walk_forward_folds(
-            ctx=ctx,
-            fold_specs=fold_specs,
-            combiner_config=config.combiner,
-            sample_stride=config.rebalance_cadence_hours,
-        )
+    ctx, fold_fits, fold_factor_specs, fold_discoveries = prepare_walk_forward_folds(
+        ctx=ctx,
+        fold_specs=fold_specs,
+        config=config,
+    )
 
     portfolio_name = f"wf_{config.combiner.method}_{config.rebalance_cadence_hours}h"
     backtest, fold_results, locked_portfolio = replay_walk_forward_oos(

@@ -610,6 +610,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Exclude curated seed Factors from the joint orthogonal discovery admission pool.",
     )
     research_parser.add_argument(
+        "--strict-discovery-gate",
+        action="store_true",
+        help=(
+            "Disable controlled minimum-pool backfill and admit only Factors that pass every "
+            "single-Factor admission gate strictly."
+        ),
+    )
+    research_parser.add_argument(
         "--output-dir",
         default=None,
         help=(
@@ -1040,6 +1048,7 @@ def _handle_research(
                 max_pairwise_spearman=float(args.discovery_max_corr),
                 min_admitted_factors=int(args.discovery_min_factors),
                 max_admitted_factors=int(args.discovery_max_factors),
+                relax_gate_if_below_min=not bool(args.strict_discovery_gate),
             )
             discovery_cfg = FactorDiscoveryConfig(
                 seed=int(args.discovery_seed),

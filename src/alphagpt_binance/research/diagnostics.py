@@ -613,8 +613,10 @@ def compute_factor_marginal_attribution(
     rows: list[FactorMarginalAttributionRow] = []
     for fname in all_factors:
         w_vals = [float(fit.factor_weights.get(fname, 0.0)) for fit in fold_fits]
-        ic_vals = [float(fit.factor_mean_ic.get(fname, 0.0)) for fit in fold_fits]
-        icir_vals = [float(fit.factor_icir.get(fname, 0.0)) for fit in fold_fits]
+        ic_vals = [
+            float(fit.factor_mean_ic[fname]) for fit in fold_fits if fname in fit.factor_mean_ic
+        ]
+        icir_vals = [float(fit.factor_icir[fname]) for fit in fold_fits if fname in fit.factor_icir]
 
         mean_w = float(np.mean(w_vals)) if w_vals else 0.0
         std_w = float(np.std(w_vals, ddof=0)) if len(w_vals) >= 2 else 0.0

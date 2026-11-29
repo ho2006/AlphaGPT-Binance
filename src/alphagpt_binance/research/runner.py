@@ -25,7 +25,7 @@ from alphagpt_binance.execution.backtest_runner import (
     BacktestResult,
     _build_macro_reference_series,
 )
-from alphagpt_binance.factors import CANONICAL_FIELDS, FactorSpec, format_factor, get_seed_factors
+from alphagpt_binance.factors import FactorSpec, format_factor, get_seed_factors
 from alphagpt_binance.portfolio import FactorPortfolioConfig
 from alphagpt_binance.research.baselines import (
     BASELINE_NAMES,
@@ -45,7 +45,6 @@ from alphagpt_binance.research.diagnostics import (
 )
 from alphagpt_binance.research.discovery import (
     DiscoveryReportSummary,
-    FoldDiscoverySummary,
     build_discovery_report_summary,
 )
 from alphagpt_binance.research.holdout import (
@@ -60,10 +59,11 @@ from alphagpt_binance.research.walk_forward import (
     WalkForwardFoldSpec,
     build_purged_walk_forward_folds,
     build_sealed_holdout_fold,
-    discover_and_fit_walk_forward_folds,
     fit_walk_forward_folds,
     load_research_market_context,
+    prepare_walk_forward_folds,
     replay_walk_forward_oos,
+    resolve_discovery_extra_fields,
 )
 from alphagpt_binance.runtime.clock import Clock
 
@@ -535,7 +535,7 @@ class ResearchResult:
                     f"| Deterministic Seed | `{d.seed}` |",
                     f"| Max AST Depth | `{d.max_depth}` |",
                     (
-                        f"| Orthogonal Gate Threshold | "
+                        f"| Orthogonal Gate Ceiling | "
                         f"`|Spearman rho| < {d.max_pairwise_spearman:.2f}` |"
                     ),
                     f"| Total Candidate Evaluations (All Folds) | {d.total_trials_evaluated} |",
@@ -546,15 +546,21 @@ class ResearchResult:
                     "### Promoted Factor Expressions & Train/OOS Diagnostics",
                     "",
                     (
-                        "| Factor | Source | Depth | Folds | Mean Train IC | Mean Train ICIR | "
-                        "Sign Consistency | Mean Turnover | Gross Marginal Return | Formula |"
+                        "| Factor | Source | Gate | Depth | Folds | Mean Train IC | "
+                        "Mean Train ICIR | Sign Consistency | Mean Turnover | "
+                        "Gross Marginal Return | Formula |"
                     ),
-                    "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+                    "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
                 ]
             )
             for pitem in d.promoted_factors:
+                gate_label = (
+                    "strict"
+                    if pitem.backfill_folds == 0
+                    else f"backfill ({pitem.backfill_folds}/{pitem.folds_promoted})"
+                )
                 lines.append(
-                    f"| `{pitem.name}` | `{pitem.source}` | {pitem.depth} | "
+                    f"| `{pitem.name}` | `{pitem.source}` | {gate_label} | {pitem.depth} | "
                     f"{pitem.folds_promoted} | {pitem.mean_train_ic:+.4f} | "
                     f"{pitem.mean_train_icir:+.3f} | {pitem.mean_subperiod_consistency:.1%} | "
                     f"{pitem.mean_factor_turnover:.3f} | {pitem.gross_marginal_return:+.2%} | "
@@ -719,18 +725,11 @@ def run_research(
 
     guarded_store = guard.guard_store(store, bounds)
     seed_baseline_specs = get_seed_factors()
-    extra_fields: tuple[str, ...] = ()
-    if config.discovery is not None:
-        extra_fields = (
-            config.discovery.candidate_fields
-            if config.discovery.candidate_fields is not None
-            else tuple(sorted(CANONICAL_FIELDS))
-        )
     ctx = load_research_market_context(
         guarded_store,
         factor_specs=active_factors,
         extra_factor_specs=seed_baseline_specs,
-        extra_fields=extra_fields,
+        extra_fields=resolve_discovery_extra_fields(config),
         universe_config=config.universe_config,
         use_dynamic_universe=config.use_dynamic_universe,
         start_utc=resolved_start,
@@ -753,25 +752,15 @@ def run_research(
             label_horizon_hours=config.combiner.label_horizon_hours,
         )
 
-    fold_factor_specs: tuple[tuple[FactorSpec, ...], ...] | None = None
-    fold_discoveries: tuple[FoldDiscoverySummary, ...] | None = None
-    if config.discovery is not None:
-        ctx, fold_fits, fold_factor_specs, fold_discoveries = discover_and_fit_walk_forward_folds(
-            ctx=ctx,
-            fold_specs=fold_specs,
-            discovery_config=config.discovery,
-            combiner_config=config.combiner,
-            sample_stride=config.rebalance_cadence_hours,
-        )
-        portfolio_name = f"wf_disc_{config.combiner.method}_{config.rebalance_cadence_hours}h"
-    else:
-        fold_fits = fit_walk_forward_folds(
-            ctx=ctx,
-            fold_specs=fold_specs,
-            combiner_config=config.combiner,
-            sample_stride=config.rebalance_cadence_hours,
-        )
-        portfolio_name = f"wf_{config.combiner.method}_{config.rebalance_cadence_hours}h"
+    ctx, fold_fits, fold_factor_specs, fold_discoveries = prepare_walk_forward_folds(
+        ctx=ctx,
+        fold_specs=fold_specs,
+        config=config,
+    )
+    portfolio_prefix = "wf_disc" if config.discovery is not None else "wf"
+    portfolio_name = (
+        f"{portfolio_prefix}_{config.combiner.method}_{config.rebalance_cadence_hours}h"
+    )
 
     candidate_bt, fold_results, locked_portfolio = replay_walk_forward_oos(
         ctx=ctx,
