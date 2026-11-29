@@ -219,10 +219,6 @@ class FactorPortfolioEngine:
     def kill_switch_triggered(self) -> bool:
         return self._kill_switch_triggered
 
-    def latch_kill_switch(self) -> None:
-        """Latch the drawdown Kill-Switch (e.g. when carrying state across fold boundaries)."""
-        self._kill_switch_triggered = True
-
     def reset_kill_switch(self) -> None:
         """Explicitly clear a latched drawdown Kill-Switch after operator review."""
         self._kill_switch_triggered = False

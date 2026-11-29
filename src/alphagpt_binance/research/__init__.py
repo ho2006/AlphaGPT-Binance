@@ -1,130 +1,15 @@
-"""Offline research workflows, Purged Walk-Forward, Baseline Suite, and Sealed Holdout guard."""
+"""Optional CUDA research workflows, Purged Walk-Forward, and Factor discovery."""
 
 from __future__ import annotations
 
 import importlib.util
 
-from alphagpt_binance.research.baselines import (
-    BASELINE_LABELS,
-    BASELINE_NAMES,
-    BaselineResult,
-    run_baseline_suite,
-)
-from alphagpt_binance.research.combiners import (
-    COMBINER_METHODS,
-    CombinerConfig,
-    CombinerMethod,
-    FoldFactorFit,
-    ForwardLabelResult,
-    compute_forward_net_labels,
-    fit_factor_combiner,
-    rasterize_bar_funding,
-)
-from alphagpt_binance.research.diagnostics import (
-    DsrDiagnostics,
-    FactorMarginalAttributionRow,
-    RegimeBreakdownRow,
-    YearlyBreakdownRow,
-    compute_bull_bear_regime_breakdown,
-    compute_deflated_sharpe_ratio,
-    compute_factor_marginal_attribution,
-    compute_yearly_breakdown,
-    extract_daily_returns,
-)
-from alphagpt_binance.research.holdout import (
-    HoldoutBounds,
-    HoldoutGuardedStore,
-    HoldoutMode,
-    ProtocolFingerprint,
-    ResearchError,
-    SealedHoldoutGuard,
-    SealedHoldoutPolicy,
-    SealedHoldoutViolationError,
-)
-from alphagpt_binance.research.runner import (
-    BASELINE_EQUITY_SCHEMA,
-    RESEARCH_EQUITY_CURVE_SCHEMA,
-    WALK_FORWARD_FOLDS_SCHEMA,
-    CadenceComparisonEntry,
-    CostStressEntry,
-    ResearchResult,
-    run_research,
-)
-from alphagpt_binance.research.walk_forward import (
-    BarMatrices,
-    LoadedMarketContext,
-    ResearchConfig,
-    WalkForwardConfig,
-    WalkForwardFoldResult,
-    WalkForwardFoldSpec,
-    WalkForwardReplayOutput,
-    WindowMode,
-    build_purged_walk_forward_folds,
-    build_sealed_holdout_fold,
-    extract_bar_market_states,
-    fit_walk_forward_folds,
-    load_research_market_context,
-    replay_walk_forward_oos,
-    run_purged_walk_forward,
-)
-
 _RESEARCH_MODULES: tuple[str, ...] = ("torch", "scipy", "sklearn")
 
 __all__ = [
-    "BASELINE_EQUITY_SCHEMA",
-    "BASELINE_LABELS",
-    "BASELINE_NAMES",
-    "COMBINER_METHODS",
-    "RESEARCH_EQUITY_CURVE_SCHEMA",
-    "WALK_FORWARD_FOLDS_SCHEMA",
-    "BarMatrices",
-    "BaselineResult",
-    "CadenceComparisonEntry",
-    "CombinerConfig",
-    "CombinerMethod",
-    "CostStressEntry",
-    "DsrDiagnostics",
-    "FactorMarginalAttributionRow",
-    "FoldFactorFit",
-    "ForwardLabelResult",
-    "HoldoutBounds",
-    "HoldoutGuardedStore",
-    "HoldoutMode",
-    "LoadedMarketContext",
-    "ProtocolFingerprint",
-    "RegimeBreakdownRow",
-    "ResearchConfig",
-    "ResearchError",
-    "ResearchResult",
-    "SealedHoldoutGuard",
-    "SealedHoldoutPolicy",
-    "SealedHoldoutViolationError",
-    "WalkForwardConfig",
-    "WalkForwardFoldResult",
-    "WalkForwardFoldSpec",
-    "WalkForwardReplayOutput",
-    "WindowMode",
-    "YearlyBreakdownRow",
-    "build_purged_walk_forward_folds",
-    "build_sealed_holdout_fold",
-    "compute_bull_bear_regime_breakdown",
-    "compute_deflated_sharpe_ratio",
-    "compute_factor_marginal_attribution",
-    "compute_forward_net_labels",
-    "compute_yearly_breakdown",
-    "extract_bar_market_states",
-    "extract_daily_returns",
-    "fit_factor_combiner",
-    "fit_walk_forward_folds",
-    "load_research_market_context",
     "missing_research_dependencies",
-    "rasterize_bar_funding",
-    "replay_walk_forward_oos",
     "require_research_dependencies",
     "research_dependencies_available",
-    "run_baseline_suite",
-    "run_purged_walk_forward",
-    "run_research",
 ]
 
 

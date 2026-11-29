@@ -35,25 +35,14 @@ from alphagpt_binance.execution import (
     ExecutionError,
     run_backtest,
 )
-from alphagpt_binance.factors import FactorError, FactorSpec, get_seed_factor, get_seed_factors
+from alphagpt_binance.factors import FactorError, get_seed_factor
 from alphagpt_binance.portfolio import (
     FactorPortfolioConfig,
     FactorWeight,
-    MacroOffsetConfig,
     PortfolioError,
-    RiskEnvelopeConfig,
     load_portfolio_config,
 )
-from alphagpt_binance.research import (
-    COMBINER_METHODS,
-    CombinerConfig,
-    ResearchConfig,
-    ResearchError,
-    SealedHoldoutPolicy,
-    WalkForwardConfig,
-    research_dependencies_available,
-    run_research,
-)
+from alphagpt_binance.research import research_dependencies_available
 from alphagpt_binance.runtime import (
     Clock,
     HttpTransport,
@@ -73,6 +62,7 @@ COMMAND_NAMES: tuple[str, ...] = (
 )
 
 _UNIMPLEMENTED_COMMANDS: dict[str, str] = {
+    "research": "#7/#8",
     "trade": "#9/#10/#11",
     "status": "#9",
 }
@@ -337,200 +327,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit the Universe schedule, events, and summary as JSON.",
     )
 
-    research_parser = subparsers.add_parser(
+    subparsers.add_parser(
         "research",
-        help=(
-            "Run Purged Walk-Forward validation, Baseline Suite evaluation, "
-            "and Sealed Holdout guard."
-        ),
-    )
-    research_parser.add_argument(
-        "--store",
-        default="data/usdm",
-        help="Root directory of the partitioned Parquet market store (default: data/usdm).",
-    )
-    research_parser.add_argument(
-        "--seed-factors",
-        default=None,
-        help=(
-            "Optional comma-separated curated seed Factor names "
-            "(default: full curated seed catalog)."
-        ),
-    )
-    research_parser.add_argument(
-        "--combiner",
-        choices=COMBINER_METHODS,
-        default="ridge",
-        help="Interpretable rolling Factor combiner (default: ridge).",
-    )
-    research_parser.add_argument(
-        "--l2-alpha",
-        type=float,
-        default=1.0,
-        help="L2 regularization strength for ridge/elastic_net/turnover_aware (default: 1.0).",
-    )
-    research_parser.add_argument(
-        "--l1-ratio",
-        type=float,
-        default=0.5,
-        help="L1 mix ratio in [0, 1] for elastic_net combiner (default: 0.5).",
-    )
-    research_parser.add_argument(
-        "--turnover-penalty",
-        type=float,
-        default=0.05,
-        help="Fold-to-fold weight turnover penalty for turnover_aware combiner (default: 0.05).",
-    )
-    research_parser.add_argument(
-        "--factor-turnover-penalty",
-        type=float,
-        default=0.10,
-        help="Per-Factor signal turnover penalty for turnover_aware combiner (default: 0.10).",
-    )
-    research_parser.add_argument(
-        "--label-horizon-hours",
-        type=int,
-        default=24,
-        help="Forward holding-period net return label horizon in hours (default: 24).",
-    )
-    research_parser.add_argument(
-        "--train-months",
-        type=int,
-        default=24,
-        help="Purged Walk-Forward training window in calendar months (default: 24).",
-    )
-    research_parser.add_argument(
-        "--test-months",
-        type=int,
-        default=3,
-        help="Purged Walk-Forward OOS test window in calendar months (default: 3).",
-    )
-    research_parser.add_argument(
-        "--window-mode",
-        choices=("expanding", "rolling"),
-        default="expanding",
-        help="Purged Walk-Forward training window progression mode (default: expanding).",
-    )
-    research_parser.add_argument(
-        "--purge-hours",
-        type=int,
-        default=24,
-        help="Purge isolation gap in hours (>= label-horizon-hours, default: 24).",
-    )
-    research_parser.add_argument(
-        "--embargo-hours",
-        type=int,
-        default=48,
-        help="Embargo isolation gap in hours (24..72, default: 48).",
-    )
-    research_parser.add_argument(
-        "--holdout-months",
-        type=int,
-        default=6,
-        help="Most recent calendar months locked as Sealed Holdout (default: 6).",
-    )
-    research_parser.add_argument(
-        "--unlock-sealed-holdout",
-        action="store_true",
-        help="Explicitly unlock the Sealed Holdout for a single one-shot final verification run.",
-    )
-    research_parser.add_argument(
-        "--holdout-registry",
-        default=None,
-        help="Optional path to the one-shot Sealed Holdout protocol ledger JSON file.",
-    )
-    research_parser.add_argument(
-        "--start",
-        default=None,
-        help="Inclusive UTC start date (YYYY-MM-DD) or ISO-8601 Decision Bar boundary.",
-    )
-    research_parser.add_argument(
-        "--end",
-        default=None,
-        help="Inclusive UTC end date (YYYY-MM-DD, end-of-day) or ISO-8601 Decision Bar boundary.",
-    )
-    research_parser.add_argument(
-        "--initial-equity",
-        type=float,
-        default=10_000.0,
-        help="Starting cross-margin USDT account equity (default: 10000.0).",
-    )
-    research_parser.add_argument(
-        "--taker-fee-bps",
-        type=float,
-        default=5.0,
-        help="Taker fee rate in basis points (default: 5.0).",
-    )
-    research_parser.add_argument(
-        "--base-slippage-bps",
-        type=float,
-        default=1.0,
-        help="Base dynamic slippage component in basis points (default: 1.0).",
-    )
-    research_parser.add_argument(
-        "--cadence-hours",
-        type=int,
-        choices=(1, 4, 8),
-        default=4,
-        help="Primary Decision Bar rebalance cadence in hours (default: 4).",
-    )
-    research_parser.add_argument(
-        "--max-gross-leverage",
-        type=float,
-        default=2.0,
-        help="Risk Envelope Gross Leverage cap (default: 2.0).",
-    )
-    research_parser.add_argument(
-        "--max-single-exposure",
-        type=float,
-        default=0.20,
-        help="Risk Envelope single-contract exposure cap (default: 0.20).",
-    )
-    research_parser.add_argument(
-        "--no-trade-band",
-        type=float,
-        default=0.02,
-        help="Risk Envelope No-Trade Band deadband (default: 0.02).",
-    )
-    research_parser.add_argument(
-        "--macro-offset",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Enable or disable the low-frequency macro Net Exposure offset (default: disabled).",
-    )
-    research_parser.add_argument(
-        "--no-dynamic-universe",
-        action="store_true",
-        help=(
-            "Evaluate directly on all contracts in the Parquet store "
-            "without dynamic Universe warmup."
-        ),
-    )
-    _add_universe_config_args(
-        research_parser,
-        frequency_flag="--universe-frequency",
-        frequency_dest="universe_frequency",
-    )
-    research_parser.add_argument(
-        "--n-trials",
-        type=int,
-        default=None,
-        help="Effective trial count N for Deflated Sharpe Ratio multiple-testing adjustment.",
-    )
-    research_parser.add_argument(
-        "--output-dir",
-        default=None,
-        help=(
-            "Directory to export the offline artifact package (report.md, metrics.json, "
-            "Parquet curves, locked_portfolio.json). Defaults to an isolated folder under "
-            "artifacts/research/."
-        ),
-    )
-    research_parser.add_argument(
-        "--json",
-        action="store_true",
-        dest="as_json",
-        help="Emit structured research metrics, baselines, DSR, and stress tests as JSON.",
+        help="Run Purged Walk-Forward validation, Baseline Suite evaluation, and Factor discovery.",
     )
     backtest_parser = subparsers.add_parser(
         "backtest",
@@ -880,121 +679,6 @@ def _handle_backtest(
     return 0
 
 
-def _handle_research(
-    args: argparse.Namespace,
-    *,
-    context: RuntimeContext,
-    out: TextIO,
-    err: TextIO,
-) -> int:
-    try:
-        factor_specs: tuple[FactorSpec, ...]
-        if args.seed_factors is not None:
-            names = tuple(
-                part.strip() for part in str(args.seed_factors).split(",") if part.strip()
-            )
-            if not names:
-                raise ValueError("--seed-factors must contain at least one seed Factor name")
-            factor_specs = tuple(get_seed_factor(name) for name in names)
-        else:
-            factor_specs = get_seed_factors()
-
-        start_utc = (
-            _parse_cli_utc_bound(str(args.start), is_end=False) if args.start is not None else None
-        )
-        end_utc = _parse_cli_utc_bound(str(args.end), is_end=True) if args.end is not None else None
-        universe_cfg = _universe_config_from_args(args, frequency_attr="universe_frequency")
-        max_gross = float(args.max_gross_leverage)
-        risk_cfg = RiskEnvelopeConfig(
-            base_gross_leverage=min(1.0, max_gross),
-            max_gross_leverage=max_gross,
-            max_single_exposure=float(args.max_single_exposure),
-            no_trade_band=float(args.no_trade_band),
-            macro_offset=MacroOffsetConfig(enabled=bool(args.macro_offset)),
-        )
-        cost_model = CostModelConfig(
-            taker_fee_rate=float(args.taker_fee_bps) * 1e-4,
-            base_slippage_bps=float(args.base_slippage_bps),
-        )
-        wf_cfg = WalkForwardConfig(
-            train_window_months=int(args.train_months),
-            test_window_months=int(args.test_months),
-            window_mode=args.window_mode,
-            purge_hours=int(args.purge_hours),
-            embargo_hours=int(args.embargo_hours),
-        )
-        combiner_cfg = CombinerConfig(
-            method=args.combiner,
-            label_horizon_hours=int(args.label_horizon_hours),
-            l2_alpha=float(args.l2_alpha),
-            l1_ratio=float(args.l1_ratio),
-            turnover_penalty=float(args.turnover_penalty),
-            factor_turnover_penalty=float(args.factor_turnover_penalty),
-        )
-        holdout_cfg = SealedHoldoutPolicy(
-            holdout_months=int(args.holdout_months),
-            allow_final_unlock=bool(args.unlock_sealed_holdout),
-            registry_path=(
-                Path(str(args.holdout_registry)) if args.holdout_registry is not None else None
-            ),
-        )
-        research_cfg = ResearchConfig(
-            walk_forward=wf_cfg,
-            combiner=combiner_cfg,
-            holdout=holdout_cfg,
-            risk_envelope=risk_cfg,
-            cost_model=cost_model,
-            universe_config=universe_cfg,
-            initial_equity=float(args.initial_equity),
-            rebalance_cadence_hours=int(args.cadence_hours),
-            use_dynamic_universe=not bool(args.no_dynamic_universe),
-            trial_count=int(args.n_trials) if args.n_trials is not None else None,
-            start_utc=start_utc,
-            end_utc=end_utc,
-        )
-        store = ParquetMarketStore(Path(str(args.store)))
-        result = run_research(
-            store,
-            research_cfg,
-            factor_specs=factor_specs,
-            clock=context.clock,
-        )
-        if args.output_dir is not None:
-            resolved_out_dir = Path(str(args.output_dir))
-        else:
-            ts_slug = context.clock.now_utc().strftime("%Y%m%dT%H%M%SZ")
-            short_hash = result.protocol.protocol_hash[:8]
-            resolved_out_dir = (
-                Path("artifacts")
-                / "research"
-                / f"{ts_slug}_{research_cfg.combiner.method}_{short_hash}"
-            )
-        exported_paths = result.export(resolved_out_dir)
-    except (
-        DataError,
-        ExecutionError,
-        FactorError,
-        KeyError,
-        OSError,
-        PortfolioError,
-        ResearchError,
-        ValueError,
-    ) as exc:
-        err.write(f"Research run failed: {exc}\n")
-        return 1
-
-    if args.as_json:
-        payload = result.to_report_dict()
-        payload["output_dir"] = str(resolved_out_dir)
-        payload["exported_files"] = {k: str(v) for k, v in exported_paths.items()}
-        out.write(json.dumps(payload, indent=2) + "\n")
-        return 0
-
-    out.write(result.format_text_report())
-    out.write(f"Exported offline research artifact package to {resolved_out_dir}\n")
-    return 0
-
-
 def run_cli(
     argv: Sequence[str],
     *,
@@ -1019,9 +703,6 @@ def run_cli(
         if data_command == "sync":
             return _handle_data_sync(args, context=context, out=out, err=err)
         return _handle_data_universe(args, out=out, err=err)
-
-    if command == "research":
-        return _handle_research(args, context=context, out=out, err=err)
 
     if command == "backtest":
         return _handle_backtest(args, out=out, err=err)
