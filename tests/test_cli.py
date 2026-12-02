@@ -7,6 +7,7 @@ import json
 import subprocess
 import sys
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
@@ -90,10 +91,8 @@ def test_cli_help_succeeds_for_root_and_all_subcommands(argv: list[str]) -> None
 @pytest.mark.parametrize(
     ("argv", "expected_command"),
     [
-        (["trade", "--mode", "dry-run"], "trade"),
-        (["trade", "--mode", "canary"], "trade"),
-        (["trade", "--mode", "live"], "trade"),
-        (["status"], "status"),
+        (["trade", "--mode", "canary"], "trade --mode canary"),
+        (["trade", "--mode", "live"], "trade --mode live"),
     ],
 )
 def test_cli_bootstrap_domain_subcommands_are_wired_and_report_unimplemented(
@@ -107,6 +106,32 @@ def test_cli_bootstrap_domain_subcommands_are_wired_and_report_unimplemented(
     assert exit_code == 1
     assert expected_command in stderr.getvalue()
     assert "not yet implemented" in stderr.getvalue().lower()
+
+
+def test_cli_trade_dry_run_requires_portfolio_config_or_existing_ledger(tmp_path: Path) -> None:
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    exit_code = run_cli(
+        ["trade", "--mode", "dry-run", "--ledger", str(tmp_path / "missing.sqlite")],
+        context=_test_context(),
+        stdout=stdout,
+        stderr=stderr,
+    )
+    assert exit_code == 1
+    assert "--portfolio-config" in stderr.getvalue()
+
+
+def test_cli_status_reports_missing_ledger_cleanly(tmp_path: Path) -> None:
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    exit_code = run_cli(
+        ["status", "--ledger", str(tmp_path / "missing.sqlite")],
+        context=_test_context(),
+        stdout=stdout,
+        stderr=stderr,
+    )
+    assert exit_code == 1
+    assert "does not exist" in stderr.getvalue().lower()
 
 
 def test_cli_trade_rejects_non_canonical_mode_names() -> None:

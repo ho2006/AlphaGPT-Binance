@@ -227,6 +227,36 @@ class FactorPortfolioEngine:
         """Explicitly clear a latched drawdown Kill-Switch after operator review."""
         self._kill_switch_triggered = False
 
+    def export_state(self) -> dict[str, object]:
+        """Export carried Factor attribution and Kill-Switch latch state for persistence."""
+        return {
+            "kill_switch_triggered": bool(self._kill_switch_triggered),
+            "carried_factor_exposures": {
+                sym: {fname: float(val) for fname, val in fmap.items()}
+                for sym, fmap in self._carried_factor_exposures.items()
+            },
+            "carried_macro_exposures": {
+                sym: float(val) for sym, val in self._carried_macro_exposures.items()
+            },
+        }
+
+    def restore_state(self, state: Mapping[str, object]) -> None:
+        """Restore carried Factor attribution and Kill-Switch latch state across restarts."""
+        self._kill_switch_triggered = bool(state.get("kill_switch_triggered", False))
+        raw_factors = state.get("carried_factor_exposures")
+        self._carried_factor_exposures = {}
+        if isinstance(raw_factors, Mapping):
+            for sym, fmap in raw_factors.items():
+                if isinstance(fmap, Mapping):
+                    self._carried_factor_exposures[str(sym).strip().upper()] = {
+                        str(fname): float(val) for fname, val in fmap.items()
+                    }
+        raw_macro = state.get("carried_macro_exposures")
+        self._carried_macro_exposures = {}
+        if isinstance(raw_macro, Mapping):
+            for sym, val in raw_macro.items():
+                self._carried_macro_exposures[str(sym).strip().upper()] = float(val)
+
     def _normalize_factor_cross_section(
         self,
         raw_vals: npt.NDArray[np.float64],

@@ -32,8 +32,11 @@ from alphagpt_binance.data.models import (
 from alphagpt_binance.execution import (
     BacktestConfig,
     CostModelConfig,
+    DryRunConfig,
     ExecutionError,
+    SQLiteAuditLedger,
     run_backtest,
+    run_dry_run,
 )
 from alphagpt_binance.factors import FactorError, FactorSpec, get_seed_factor, get_seed_factors
 from alphagpt_binance.portfolio import (
@@ -61,6 +64,8 @@ from alphagpt_binance.runtime import (
     HttpTransport,
     HttpTransportError,
     HttpxTransport,
+    MarketStream,
+    MarketStreamError,
     SystemClock,
     ensure_utc,
 )
@@ -74,9 +79,9 @@ COMMAND_NAMES: tuple[str, ...] = (
     "status",
 )
 
-_UNIMPLEMENTED_COMMANDS: dict[str, str] = {
-    "trade": "#9/#10/#11",
-    "status": "#9",
+_UNIMPLEMENTED_TRADE_MODES: dict[str, str] = {
+    "canary": "#11",
+    "live": "#11",
 }
 
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -88,6 +93,7 @@ class RuntimeContext:
 
     clock: Clock
     http: HttpTransport
+    market_stream: MarketStream | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -750,10 +756,149 @@ def build_parser() -> argparse.ArgumentParser:
         default="dry-run",
         help="Execution mode (default: dry-run).",
     )
+    trade_parser.add_argument(
+        "--portfolio-config",
+        default=None,
+        help=(
+            "Path to a locked Factor Portfolio JSON configuration file "
+            "(optional when resuming an existing SQLite audit ledger)."
+        ),
+    )
+    trade_parser.add_argument(
+        "--seed-factors",
+        default=None,
+        help=(
+            "Comma-separated curated seed Factor names for an equal-weight Factor Portfolio "
+            "(used when --portfolio-config is omitted)."
+        ),
+    )
+    trade_parser.add_argument(
+        "--ledger",
+        default=".runtime/dry_run.sqlite",
+        help="Path to the local SQLite audit ledger (default: .runtime/dry_run.sqlite).",
+    )
+    trade_parser.add_argument(
+        "--store",
+        default=None,
+        help="Optional local Parquet market store directory used to accelerate history warmup.",
+    )
+    trade_parser.add_argument(
+        "--symbols",
+        default=None,
+        help=(
+            "Optional comma-separated USD-M perpetual contracts to observe "
+            "(omit to discover active USD-M perpetuals from public exchangeInfo)."
+        ),
+    )
+    trade_parser.add_argument(
+        "--initial-equity",
+        type=float,
+        default=10_000.0,
+        help="Initial simulated cross-margin USDT equity for a new ledger (default: 10000.0).",
+    )
+    trade_parser.add_argument(
+        "--taker-fee-bps",
+        type=float,
+        default=5.0,
+        help="Taker fee rate in basis points (default: 5.0).",
+    )
+    trade_parser.add_argument(
+        "--base-slippage-bps",
+        type=float,
+        default=1.0,
+        help="Base dynamic slippage component in basis points (default: 1.0).",
+    )
+    trade_parser.add_argument(
+        "--no-bbo-fills",
+        action="store_true",
+        help="Disable live BBO ask/bid crossing and fill from closed bar price + slippage.",
+    )
+    trade_parser.add_argument(
+        "--max-gross-leverage",
+        type=float,
+        default=None,
+        help="Optional Risk Envelope Gross Leverage cap override.",
+    )
+    trade_parser.add_argument(
+        "--max-single-exposure",
+        type=float,
+        default=None,
+        help="Optional Risk Envelope single-contract exposure cap override.",
+    )
+    trade_parser.add_argument(
+        "--no-trade-band",
+        type=float,
+        default=None,
+        help="Optional Risk Envelope No-Trade Band override.",
+    )
+    trade_parser.add_argument(
+        "--cadence-hours",
+        type=int,
+        choices=(1, 4, 8),
+        default=None,
+        help="Optional rebalance Decision Bar cadence in hours (1, 4, or 8).",
+    )
+    trade_parser.add_argument(
+        "--macro-offset",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable the low-frequency macro Net Exposure offset.",
+    )
+    trade_parser.add_argument(
+        "--rest-base-url",
+        default=DEFAULT_REST_BASE_URL,
+        help="Base URL for Binance USD-M public REST endpoints.",
+    )
+    trade_parser.add_argument(
+        "--warmup-bars",
+        type=int,
+        default=168,
+        help="Number of historical closed 1-hour bars to warm up Factors (default: 168).",
+    )
+    trade_parser.add_argument(
+        "--poll-interval-seconds",
+        type=float,
+        default=5.0,
+        help="Polling interval in seconds between public market checks (default: 5.0).",
+    )
+    trade_parser.add_argument(
+        "--max-bars",
+        type=int,
+        default=None,
+        help="Optional maximum number of new Decision Bars to process before exiting.",
+    )
+    trade_parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Process available closed Decision Bar(s) once and exit cleanly.",
+    )
+    trade_parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit the Dry-Run Mode session summary as JSON.",
+    )
 
-    subparsers.add_parser(
+    status_parser = subparsers.add_parser(
         "status",
         help="Inspect runtime equity, open positions, Funding Settlement ledger, and attribution.",
+    )
+    status_parser.add_argument(
+        "--ledger",
+        default=".runtime/dry_run.sqlite",
+        help="Path to the local SQLite audit ledger (default: .runtime/dry_run.sqlite).",
+    )
+    status_parser.add_argument(
+        "--recent-fills",
+        type=int,
+        default=10,
+        help="Maximum number of recent rebalance fills to display (default: 10).",
+    )
+    status_parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit runtime status as JSON.",
     )
 
     return parser
@@ -1118,6 +1263,109 @@ def _handle_research(
     return 0
 
 
+def _resolve_trade_portfolio_config(
+    args: argparse.Namespace,
+    *,
+    ledger_path: Path,
+) -> FactorPortfolioConfig:
+    if args.portfolio_config is not None or args.seed_factors is not None:
+        return _build_portfolio_config_from_cli(args)
+    if ledger_path.is_file():
+        with SQLiteAuditLedger(ledger_path, read_only=True) as ledger:
+            state = ledger.load_state()
+        if state is not None:
+            return state.load_portfolio_config()
+    raise ValueError(
+        "trade --mode dry-run requires --portfolio-config or --seed-factors "
+        "(or an existing initialized --ledger)"
+    )
+
+
+def _handle_trade(
+    args: argparse.Namespace,
+    *,
+    context: RuntimeContext,
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    mode = str(args.mode)
+    if mode in _UNIMPLEMENTED_TRADE_MODES:
+        tracking = _UNIMPLEMENTED_TRADE_MODES[mode]
+        err.write(
+            f"Command 'trade --mode {mode}' is not yet implemented (tracked in {tracking}).\n"
+        )
+        return 1
+
+    try:
+        ledger_path = Path(str(args.ledger))
+        portfolio_cfg = _resolve_trade_portfolio_config(args, ledger_path=ledger_path)
+        symbols = _parse_symbols_arg(args.symbols)
+        cost_model = CostModelConfig(
+            taker_fee_rate=float(args.taker_fee_bps) * 1e-4,
+            base_slippage_bps=float(args.base_slippage_bps),
+        )
+        dry_cfg = DryRunConfig(
+            ledger_path=ledger_path,
+            initial_equity=float(args.initial_equity),
+            cost_model=cost_model,
+            use_bbo_fills=not bool(args.no_bbo_fills),
+            symbols=symbols,
+            store_dir=Path(str(args.store)) if args.store is not None else None,
+            endpoints=DataEndpoints(rest_base_url=str(args.rest_base_url)),
+            warmup_bars=int(args.warmup_bars),
+            poll_interval_seconds=float(args.poll_interval_seconds),
+            max_bars=int(args.max_bars) if args.max_bars is not None else None,
+            once=bool(args.once),
+        )
+        result = run_dry_run(
+            portfolio_cfg,
+            dry_cfg,
+            http=context.http,
+            clock=context.clock,
+            market_stream=context.market_stream,
+        )
+    except (
+        DataError,
+        ExecutionError,
+        FactorError,
+        HttpTransportError,
+        KeyError,
+        MarketStreamError,
+        OSError,
+        PortfolioError,
+        ValueError,
+    ) as exc:
+        err.write(f"Dry-Run Mode failed: {exc}\n")
+        return 1
+
+    if args.as_json:
+        out.write(json.dumps(result.to_dict(), indent=2) + "\n")
+    else:
+        out.write(result.format_text_report())
+    return 0
+
+
+def _handle_status(
+    args: argparse.Namespace,
+    *,
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    try:
+        ledger_path = Path(str(args.ledger))
+        with SQLiteAuditLedger(ledger_path, read_only=True) as ledger:
+            snapshot = ledger.build_status_snapshot(recent_fills_limit=int(args.recent_fills))
+    except (ExecutionError, OSError, PortfolioError, ValueError) as exc:
+        err.write(f"Status inspection failed: {exc}\n")
+        return 1
+
+    if args.as_json:
+        out.write(json.dumps(snapshot.to_dict(), indent=2) + "\n")
+    else:
+        out.write(snapshot.format_text_report())
+    return 0
+
+
 def run_cli(
     argv: Sequence[str],
     *,
@@ -1149,8 +1397,13 @@ def run_cli(
     if command == "backtest":
         return _handle_backtest(args, out=out, err=err)
 
-    tracking = _UNIMPLEMENTED_COMMANDS[command]
-    err.write(f"Command '{command}' is not yet implemented (tracked in {tracking}).\n")
+    if command == "trade":
+        return _handle_trade(args, context=context, out=out, err=err)
+
+    if command == "status":
+        return _handle_status(args, out=out, err=err)
+
+    err.write(f"Unknown command: {command!r}\n")
     return 1
 
 

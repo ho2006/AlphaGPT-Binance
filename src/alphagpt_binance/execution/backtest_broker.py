@@ -390,7 +390,9 @@ class BacktestBroker:
         order_notional: float,
         *,
         is_buy: bool,
+        symbol: str = "",
     ) -> float:
+        del symbol
         slip_frac = compute_dynamic_slippage_frac(
             order_notional,
             bar_high=state.high,
@@ -533,6 +535,7 @@ class BacktestBroker:
                     state,
                     abs(close_signed) * ref_price,
                     is_buy=close_signed > 0.0,
+                    symbol=sym,
                 )
                 fills.append(
                     self._apply_fill(
@@ -566,6 +569,7 @@ class BacktestBroker:
                     state,
                     total_order_qty * ref_price,
                     is_buy=target_sign > 0.0,
+                    symbol=sym,
                 )
                 # Leg 1: reduceOnly closing leg
                 fills.append(
@@ -619,6 +623,7 @@ class BacktestBroker:
                 state,
                 order_qty * ref_price,
                 is_buy=signed_order > 0.0,
+                symbol=sym,
             )
             fills.append(
                 self._apply_fill(
