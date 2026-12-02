@@ -8,7 +8,6 @@ import re
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Any, Literal, TextIO, get_args
 from urllib.parse import urlsplit
@@ -16,7 +15,7 @@ from urllib.parse import urlsplit
 from alphagpt_binance.execution.broker import AccountSnapshot, PositionSnapshot
 from alphagpt_binance.execution.ledger import RuntimeMode
 from alphagpt_binance.portfolio.construction import BarAttribution
-from alphagpt_binance.runtime.clock import Clock
+from alphagpt_binance.runtime.clock import Clock, format_utc_ms
 from alphagpt_binance.runtime.http import HttpRequest, HttpTransport
 
 LogLevel = Literal["INFO", "WARNING", "ERROR", "CRITICAL"]
@@ -50,12 +49,6 @@ _WEBHOOK_PATH_TOKEN_RE = re.compile(
     r"(/(?:webhooks|hook|robot/send)/)([^\s?]+)",
     re.IGNORECASE,
 )
-
-
-def _format_utc_ms(epoch_ms: int) -> str:
-    if epoch_ms <= 0:
-        return "none"
-    return datetime.fromtimestamp(epoch_ms / 1000.0, tz=UTC).isoformat().replace("+00:00", "Z")
 
 
 def _is_sensitive_key(key: str) -> bool:
@@ -182,7 +175,7 @@ class NotificationMessage:
     mode: RuntimeMode
     title: str
     summary: str
-    timestamp_utc: str
+    time_utc: str
     fields: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -202,9 +195,7 @@ class WebhookDeliveryResult:
 
 def _render_plain_text(message: NotificationMessage, *, max_chars: int = 3800) -> str:
     tag = message.severity.upper()
-    body = (
-        f"[{tag}] [{message.mode}] {message.title}\n{message.summary}\nUTC: {message.timestamp_utc}"
-    )
+    body = f"[{tag}] [{message.mode}] {message.title}\n{message.summary}\nUTC: {message.time_utc}"
     if len(body) > max_chars:
         return body[: max_chars - 3] + "..."
     return body
@@ -242,7 +233,7 @@ def format_webhook_payload(
         "mode": message.mode,
         "title": message.title,
         "summary": message.summary,
-        "timestamp_utc": message.timestamp_utc,
+        "time_utc": message.time_utc,
         "fields": redact_sensitive_data(message.fields),
     }
 
@@ -396,7 +387,7 @@ class WebhookNotifier:
             if attr_summary
             else "none"
         )
-        bar_utc = _format_utc_ms(decision_bar_ms)
+        bar_utc = format_utc_ms(decision_bar_ms)
         summary = (
             f"Factor Portfolio: {portfolio_name} | Decision Bar: {bar_utc}\n"
             f"Equity: {account.equity:,.2f} USDT | DD: {account.drawdown * 100.0:.2f}% | "
@@ -412,7 +403,7 @@ class WebhookNotifier:
             mode=mode,
             title=f"Rebalance Summary ({portfolio_name})",
             summary=summary,
-            timestamp_utc=self._now_utc_iso(),
+            time_utc=self._now_utc_iso(),
             fields={
                 "portfolio_name": portfolio_name,
                 "decision_bar_ms": decision_bar_ms,
@@ -448,7 +439,7 @@ class WebhookNotifier:
         drawdown_scale: float,
     ) -> WebhookDeliveryResult:
         """Send an urgent warning when the Risk Envelope drawdown brake halves exposure."""
-        bar_utc = _format_utc_ms(decision_bar_ms)
+        bar_utc = format_utc_ms(decision_bar_ms)
         dd_pct = account.drawdown * 100.0
         half_pct = drawdown_half_threshold * 100.0
         summary = (
@@ -463,7 +454,7 @@ class WebhookNotifier:
             mode=mode,
             title=f"Risk Envelope Drawdown Brake ({portfolio_name})",
             summary=summary,
-            timestamp_utc=self._now_utc_iso(),
+            time_utc=self._now_utc_iso(),
             fields={
                 "portfolio_name": portfolio_name,
                 "decision_bar_ms": decision_bar_ms,
@@ -496,7 +487,7 @@ class WebhookNotifier:
         )
         summary = (
             f"Factor Portfolio: {portfolio_name} | Kill-Switch ACTIVE\n"
-            f"Reason: {reason} | Triggered: {_format_utc_ms(triggered_at_ms)}\n"
+            f"Reason: {reason} | Triggered: {format_utc_ms(triggered_at_ms)}\n"
             f"Protection: {action}\n"
             f"Details: {json.dumps(safe_details, sort_keys=True, default=str)}"
         )
@@ -506,7 +497,7 @@ class WebhookNotifier:
             mode=mode,
             title=f"Kill-Switch Activated ({reason})",
             summary=summary,
-            timestamp_utc=self._now_utc_iso(),
+            time_utc=self._now_utc_iso(),
             fields={
                 "portfolio_name": portfolio_name,
                 "reason": reason,
@@ -530,7 +521,7 @@ class WebhookNotifier:
         """Send an urgent alert when an unhandled runtime exception interrupts execution."""
         safe_error = redact_url(error_message)
         bar_line = (
-            f" | Decision Bar: {_format_utc_ms(decision_bar_ms)}"
+            f" | Decision Bar: {format_utc_ms(decision_bar_ms)}"
             if decision_bar_ms is not None and decision_bar_ms > 0
             else ""
         )
@@ -543,7 +534,7 @@ class WebhookNotifier:
             mode=mode,
             title=f"Runtime Exception ({error_type})",
             summary=summary,
-            timestamp_utc=self._now_utc_iso(),
+            time_utc=self._now_utc_iso(),
             fields={
                 "portfolio_name": portfolio_name,
                 "decision_bar_ms": decision_bar_ms,
@@ -570,7 +561,7 @@ class WebhookNotifier:
             mode=mode,
             title=title,
             summary=redact_url(summary),
-            timestamp_utc=self._now_utc_iso(),
+            time_utc=self._now_utc_iso(),
             fields=redact_sensitive_data(dict(fields or {})),
         )
         return self.send(message)

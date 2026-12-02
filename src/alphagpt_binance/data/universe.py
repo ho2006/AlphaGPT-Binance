@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from bisect import bisect_left, bisect_right
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -14,7 +15,7 @@ import numpy.typing as npt
 import pandas as pd
 import pyarrow as pa
 
-from alphagpt_binance.data.models import DAY_MS, HOUR_MS, DataError
+from alphagpt_binance.data.models import DAY_MS, HOUR_MS, ContractSpec, DataError
 from alphagpt_binance.data.store import (
     ParquetMarketStore,
     commit_pending_files,
@@ -664,52 +665,20 @@ def _advance_boundary_ms(boundary_ms: int, frequency: RebalanceFrequency) -> int
     return to_utc_ms(datetime(dt.year, dt.month + 1, 1, tzinfo=UTC))
 
 
-def build_dynamic_universe(
-    store: ParquetMarketStore,
-    config: UniverseConfig | None = None,
+def _build_dynamic_universe_core(
     *,
-    start_utc: datetime | None = None,
-    end_utc: datetime | None = None,
+    histories: Mapping[str, _SymbolVolumeHistory],
+    meta_versions: Mapping[str, tuple[_ContractMetaVersion, ...]],
+    config: UniverseConfig,
+    start_ms: int | None,
+    end_ms: int | None,
 ) -> UniverseResult:
-    """Build a strictly causal dynamic Universe from a validated ParquetMarketStore."""
-    resolved_cfg = config if config is not None else UniverseConfig()
-    start_ms = to_utc_ms(ensure_utc(start_utc)) if start_utc is not None else None
-    end_ms = to_utc_ms(ensure_utc(end_utc)) if end_utc is not None else None
-    if start_ms is not None and end_ms is not None and start_ms > end_ms:
-        raise ValueError("start_utc must not exceed end_utc")
-
-    store_symbols = store.list_symbols()
-    if not store_symbols:
-        raise DataError(f"No committed 1-hour bars found in store {store.root_dir}")
-
-    meta_versions = _load_contract_versions(store)
-
-    histories: dict[str, _SymbolVolumeHistory] = {}
-    all_decision_bars: set[int] = set()
-    for symbol in store_symbols:
-        frame = store.read_bars_1h(
-            symbol,
-            end_decision_bar_ms=end_ms,
-            columns=("decision_bar_ms", "quote_volume"),
-        )
-        if frame.empty:
-            continue
-        bars_arr = frame["decision_bar_ms"].to_numpy(dtype=np.int64, copy=True)
-        qvol_arr = frame["quote_volume"].to_numpy(dtype=np.float64, copy=True)
-        prefix = np.empty(len(qvol_arr) + 1, dtype=np.float64)
-        prefix[0] = 0.0
-        np.cumsum(qvol_arr, out=prefix[1:])
-        histories[symbol] = _SymbolVolumeHistory(
-            symbol=symbol,
-            decision_bars_ms=bars_arr,
-            prefix_quote_volume=prefix,
-        )
-        all_decision_bars.update(int(x) for x in bars_arr)
-
     if not histories:
-        raise DataError(
-            f"No committed 1-hour bars available at or before requested end in {store.root_dir}"
-        )
+        raise DataError("No committed 1-hour bars available at or before requested end")
+
+    all_decision_bars: set[int] = set()
+    for hist in histories.values():
+        all_decision_bars.update(int(x) for x in hist.decision_bars_ms)
 
     sorted_symbols = tuple(sorted(histories))
     excluded_contracts: dict[str, ContractExclusionReason] = {}
@@ -717,7 +686,7 @@ def build_dynamic_universe(
     for symbol in sorted_symbols:
         versions = meta_versions.get(symbol)
         earliest_meta = versions[0] if versions else None
-        excl_reason = _static_exclusion_reason(symbol, earliest_meta, resolved_cfg)
+        excl_reason = _static_exclusion_reason(symbol, earliest_meta, config)
         if excl_reason is not None:
             excluded_contracts[symbol] = excl_reason
         else:
@@ -732,6 +701,7 @@ def build_dynamic_universe(
             f"No Decision Bars found in requested range [{effective_start_ms}, {effective_end_ms}]"
         )
 
+    resolved_cfg = config
     sym_to_col = {sym: idx for idx, sym in enumerate(sorted_symbols)}
     required_continuous_hours = (
         max(resolved_cfg.min_listing_days, resolved_cfg.volume_lookback_days) * 24
@@ -1025,4 +995,123 @@ def build_dynamic_universe(
         summary=summary,
         _snapshot_times=snapshot_times,
         _snapshot_members=snapshot_members,
+    )
+
+
+def build_dynamic_universe_from_bars(
+    bars_by_symbol: Mapping[str, tuple[npt.NDArray[np.int64], npt.NDArray[np.float64]]],
+    contract_specs: Mapping[str, ContractSpec | Sequence[ContractSpec]],
+    config: UniverseConfig | None = None,
+    *,
+    start_ms: int | None = None,
+    end_ms: int | None = None,
+) -> UniverseResult:
+    """Build a strictly causal dynamic Universe directly from in-memory 1h bar arrays & specs."""
+    resolved_cfg = config if config is not None else UniverseConfig()
+    if start_ms is not None and end_ms is not None and start_ms > end_ms:
+        raise ValueError("start_ms must not exceed end_ms")
+
+    histories: dict[str, _SymbolVolumeHistory] = {}
+    for raw_sym, (bars_arr, qvol_arr) in bars_by_symbol.items():
+        if bars_arr.size == 0:
+            continue
+        sym = raw_sym.strip().upper()
+        if end_ms is not None:
+            mask = bars_arr <= end_ms
+            bars_slice = bars_arr[mask]
+            qvol_slice = qvol_arr[mask]
+        else:
+            bars_slice = bars_arr
+            qvol_slice = qvol_arr
+        if bars_slice.size == 0:
+            continue
+        prefix = np.empty(len(qvol_slice) + 1, dtype=np.float64)
+        prefix[0] = 0.0
+        np.cumsum(qvol_slice, out=prefix[1:])
+        histories[sym] = _SymbolVolumeHistory(
+            symbol=sym,
+            decision_bars_ms=bars_slice,
+            prefix_quote_volume=prefix,
+        )
+
+    meta_versions: dict[str, tuple[_ContractMetaVersion, ...]] = {}
+    for raw_sym, spec_or_seq in contract_specs.items():
+        sym = raw_sym.strip().upper()
+        specs_list = [spec_or_seq] if isinstance(spec_or_seq, ContractSpec) else list(spec_or_seq)
+        versions = [
+            _ContractMetaVersion(
+                contract_type=sp.contract_type.upper(),
+                status=sp.status.upper(),
+                base_asset=sp.base_asset.upper(),
+                quote_asset=sp.quote_asset.upper(),
+                margin_asset=sp.margin_asset.upper(),
+                onboard_date_ms=sp.onboard_date_ms,
+                delivery_date_ms=sp.delivery_date_ms,
+                synced_at_ms=int(sp.synced_at_ms),
+            )
+            for sp in specs_list
+        ]
+        if versions:
+            meta_versions[sym] = tuple(sorted(versions, key=lambda v: v.synced_at_ms))
+
+    return _build_dynamic_universe_core(
+        histories=histories,
+        meta_versions=meta_versions,
+        config=resolved_cfg,
+        start_ms=start_ms,
+        end_ms=end_ms,
+    )
+
+
+def build_dynamic_universe(
+    store: ParquetMarketStore,
+    config: UniverseConfig | None = None,
+    *,
+    start_utc: datetime | None = None,
+    end_utc: datetime | None = None,
+) -> UniverseResult:
+    """Build a strictly causal dynamic Universe from a validated ParquetMarketStore."""
+    resolved_cfg = config if config is not None else UniverseConfig()
+    start_ms = to_utc_ms(ensure_utc(start_utc)) if start_utc is not None else None
+    end_ms = to_utc_ms(ensure_utc(end_utc)) if end_utc is not None else None
+    if start_ms is not None and end_ms is not None and start_ms > end_ms:
+        raise ValueError("start_utc must not exceed end_utc")
+
+    store_symbols = store.list_symbols()
+    if not store_symbols:
+        raise DataError(f"No committed 1-hour bars found in store {store.root_dir}")
+
+    meta_versions = _load_contract_versions(store)
+
+    histories: dict[str, _SymbolVolumeHistory] = {}
+    for symbol in store_symbols:
+        frame = store.read_bars_1h(
+            symbol,
+            end_decision_bar_ms=end_ms,
+            columns=("decision_bar_ms", "quote_volume"),
+        )
+        if frame.empty:
+            continue
+        bars_arr = frame["decision_bar_ms"].to_numpy(dtype=np.int64, copy=True)
+        qvol_arr = frame["quote_volume"].to_numpy(dtype=np.float64, copy=True)
+        prefix = np.empty(len(qvol_arr) + 1, dtype=np.float64)
+        prefix[0] = 0.0
+        np.cumsum(qvol_arr, out=prefix[1:])
+        histories[symbol] = _SymbolVolumeHistory(
+            symbol=symbol,
+            decision_bars_ms=bars_arr,
+            prefix_quote_volume=prefix,
+        )
+
+    if not histories:
+        raise DataError(
+            f"No committed 1-hour bars available at or before requested end in {store.root_dir}"
+        )
+
+    return _build_dynamic_universe_core(
+        histories=histories,
+        meta_versions=meta_versions,
+        config=resolved_cfg,
+        start_ms=start_ms,
+        end_ms=end_ms,
     )

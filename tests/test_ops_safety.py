@@ -287,10 +287,14 @@ def test_webhook_notifier_formats_rebalance_summary_and_urgent_alerts_for_all_pr
         assert "Kill-Switch" in ks_payload["content"]
     else:
         assert rebal_payload["event"] == "rebalance_summary"
+        assert "time_utc" in rebal_payload
+        assert "timestamp_utc" not in rebal_payload
         assert rebal_payload["fields"]["equity"] == 10_250.0
         assert "momentum_24h" in rebal_payload["fields"]["factor_attribution"]
         assert ks_payload["event"] == "kill_switch_triggered"
         assert ks_payload["severity"] == "critical"
+        assert "time_utc" in ks_payload
+        assert "timestamp_utc" not in ks_payload
 
 
 def test_webhook_notifier_is_fault_isolated_on_transport_and_http_errors() -> None:
@@ -1444,6 +1448,7 @@ def test_graceful_signal_shutdown_checkpoints_sqlite_cleanly_in_subprocess(
             params = dict(parse_qsl(parts.query))
             url = f"http://127.0.0.1{parts.path}"
             if parts.path.endswith("/fapi/v1/ticker/bookTicker"):
+                live_ms = int(datetime.now(tz=UTC).timestamp() * 1000)
                 rows = [
                     {
                         "symbol": sym,
@@ -1451,7 +1456,7 @@ def test_graceful_signal_shutdown_checkpoints_sqlite_cleanly_in_subprocess(
                         "bidQty": "10.0",
                         "askPrice": "100.1",
                         "askQty": "10.0",
-                        "time": latest_closed_ms,
+                        "time": live_ms,
                     }
                     for sym in exchange.symbols
                 ]
@@ -1462,6 +1467,7 @@ def test_graceful_signal_shutdown_checkpoints_sqlite_cleanly_in_subprocess(
                     url=url,
                 )
             elif parts.path.endswith("/fapi/v1/premiumIndex"):
+                live_ms = int(datetime.now(tz=UTC).timestamp() * 1000)
                 rows = [
                     {
                         "symbol": sym,
@@ -1469,7 +1475,7 @@ def test_graceful_signal_shutdown_checkpoints_sqlite_cleanly_in_subprocess(
                         "indexPrice": "100.0",
                         "lastFundingRate": "0.0001",
                         "nextFundingTime": latest_closed_ms + hour_ms,
-                        "time": latest_closed_ms,
+                        "time": live_ms,
                     }
                     for sym in exchange.symbols
                 ]
@@ -1579,3 +1585,127 @@ def test_graceful_signal_shutdown_checkpoints_sqlite_cleanly_in_subprocess(
     with SQLiteAuditLedger(ledger_path, read_only=True) as ledger:
         status = ledger.build_status_snapshot()
         assert status.total_decision_bars >= 1
+
+
+def test_stale_feed_kill_switch_triggers_on_stream_silence_and_overdue_rest_bar(
+    tmp_path: Path,
+) -> None:
+    """Proves >60s of stream silence (None timeouts) or overdue REST bar triggers Kill-Switch."""
+    hour_ms = 3_600_000
+    start_ms = int(datetime(2026, 1, 1, 0, 0, tzinfo=UTC).timestamp() * 1000)
+    exchange = _OpsFakeExchange(start_ms=start_ms, hours=32)
+    portfolio = _make_test_portfolio()
+    http = InMemoryHttpTransport(exchange.handle_http)
+
+    # Case 1: Stream goes silent for >60s (returns None timeouts while staying open, NOT EOF).
+    bar27_ms = start_ms + 28 * hour_ms
+    clock_stream = ManualClock(datetime.fromtimestamp(bar27_ms / 1000.0, tz=UTC))
+
+    class _SilentAfterEventsStream(InMemoryMarketStream):
+        def __init__(self, events: Sequence[MarketStreamEvent], target_clock: ManualClock) -> None:
+            super().__init__(events, stay_open=True)
+            self._target_clock = target_clock
+
+        def next_event(self, *, timeout_seconds: float | None = None) -> MarketStreamEvent | None:
+            ev = super().next_event(timeout_seconds=timeout_seconds)
+            if ev is None and not self._closed:
+                # Advance simulated clock on every poll timeout until >60s silence elapses!
+                self._target_clock.advance(timeout_seconds or 10.0)
+            return ev
+
+    silent_stream = _SilentAfterEventsStream(
+        exchange.make_stream_events(list(range(28))),
+        clock_stream,
+    )
+    ledger_stream_path = tmp_path / "stale_silence.sqlite"
+    res_stream = run_dry_run(
+        portfolio,
+        DryRunConfig(
+            ledger_path=ledger_stream_path,
+            initial_equity=10_000.0,
+            symbols=exchange.symbols,
+            warmup_bars=0,
+            poll_interval_seconds=20.0,
+            kill_switch=KillSwitchConfig(
+                stale_feed_threshold_ms=60_000,
+                flatten_on_kill_switch=True,
+            ),
+            webhook=WebhookConfig(provider="generic", url="https://hooks.example.com/alerts"),
+        ),
+        http=http,
+        clock=clock_stream,
+        market_stream=silent_stream,
+    )
+    assert res_stream.processed_bars == 28
+    assert res_stream.status.kill_switch_active is True
+    assert res_stream.status.kill_switch_reason == "stale_market_data"
+    assert res_stream.status.positions == ()
+
+    # Case 2: REST polling mode where closed bar 30 never arrives for >60s -> overdue Kill-Switch!
+    bar29_ms = start_ms + 29 * hour_ms
+    clock_rest = ManualClock(datetime.fromtimestamp((bar29_ms + 5_000) / 1000.0, tz=UTC))
+    # Exchange only serves klines up to bar 29 (index 28); bar 30 (index 29) is withheld!
+    exchange_missing = _OpsFakeExchange(start_ms=start_ms, hours=29)
+
+    def _rest_handler(req: HttpRequest) -> HttpResponse:
+        if req.url.endswith("/fapi/v1/ticker/bookTicker"):
+            rows = [
+                {
+                    "symbol": sym,
+                    "bidPrice": "100.0",
+                    "bidQty": "10.0",
+                    "askPrice": "100.1",
+                    "askQty": "10.0",
+                    "time": bar29_ms,
+                }
+                for sym in exchange_missing.symbols
+            ]
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                body=json.dumps(rows).encode("utf-8"),
+                url=req.url,
+            )
+        if req.url.endswith("/fapi/v1/premiumIndex"):
+            rows = [
+                {
+                    "symbol": sym,
+                    "markPrice": "100.05",
+                    "indexPrice": "100.0",
+                    "lastFundingRate": "0.0001",
+                    "nextFundingTime": bar29_ms + hour_ms,
+                    "time": bar29_ms,
+                }
+                for sym in exchange_missing.symbols
+            ]
+            return HttpResponse(
+                status_code=200,
+                headers={"Content-Type": "application/json"},
+                body=json.dumps(rows).encode("utf-8"),
+                url=req.url,
+            )
+        return exchange_missing.handle_http(req)
+
+    ledger_rest_path = tmp_path / "stale_rest_overdue.sqlite"
+    res_rest = run_dry_run(
+        portfolio,
+        DryRunConfig(
+            ledger_path=ledger_rest_path,
+            initial_equity=10_000.0,
+            symbols=exchange_missing.symbols,
+            warmup_bars=28,
+            poll_interval_seconds=25.0,
+            once=False,
+            kill_switch=KillSwitchConfig(
+                stale_feed_threshold_ms=60_000,
+                flatten_on_kill_switch=True,
+            ),
+            webhook=WebhookConfig(provider="generic", url="https://hooks.example.com/alerts"),
+        ),
+        http=InMemoryHttpTransport(_rest_handler),
+        clock=clock_rest,
+    )
+    assert res_rest.processed_bars == 1
+    assert res_rest.status.kill_switch_active is True
+    assert res_rest.status.kill_switch_reason == "stale_market_data"
+    assert res_rest.status.positions == ()

@@ -920,23 +920,6 @@ class PremiumIndexSnapshot:
     time_ms: int
 
 
-def fetch_exchange_time_ms(
-    http: HttpTransport,
-    endpoints: DataEndpoints | None = None,
-) -> int:
-    """Fetch public Binance USD-M server time in UTC milliseconds from `/fapi/v1/time`."""
-    resolved = endpoints if endpoints is not None else DataEndpoints()
-    url = f"{resolved.rest_base_url}/fapi/v1/time"
-    resp = http.send(HttpRequest(method="GET", url=url))
-    resp.raise_for_status()
-    payload = resp.json()
-    if not isinstance(payload, dict) or "serverTime" not in payload:
-        raise DataValidationError("Malformed /fapi/v1/time payload: missing serverTime")
-    return _parse_int_required(
-        str(payload["serverTime"]), field_name="serverTime", source="rest:time"
-    )
-
-
 def fetch_book_tickers(
     http: HttpTransport,
     endpoints: DataEndpoints | None = None,

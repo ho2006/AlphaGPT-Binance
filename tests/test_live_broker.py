@@ -143,6 +143,7 @@ class FakeBinanceUsdmExchange:
     )
     positions: dict[str, _FakePosition] = field(default_factory=dict)
     funding_income: list[dict[str, Any]] = field(default_factory=list)
+    user_trades: list[dict[str, Any]] = field(default_factory=list)
     orders_by_client_id: dict[str, dict[str, Any]] = field(default_factory=dict)
     submitted_orders: list[dict[str, Any]] = field(default_factory=list)
     leverage_calls: list[tuple[str, int]] = field(default_factory=list)
@@ -158,7 +159,9 @@ class FakeBinanceUsdmExchange:
     order_reject_code: int | None = None
     order_reject_msg: str = "Order rejected by fake exchange"
     crash_after_orders: int | None = None
+    latest_market_time_ms: int = HOUR_MS
     _order_seq: int = 1000
+    _trade_seq: int = 5000
     _ambiguous_fired: bool = False
 
     def __post_init__(self) -> None:
@@ -253,6 +256,9 @@ class FakeBinanceUsdmExchange:
         self.wallet_balance += realized_pnl - fee
 
         self._order_seq += 1
+        self._trade_seq += 1
+        # Real Binance USD-M POST/GET /fapi/v1/order omits commission & realizedPnl;
+        # exact fee and realizedPnl are served via signed GET /fapi/v1/userTrades.
         order = {
             "orderId": self._order_seq,
             "symbol": symbol,
@@ -267,9 +273,22 @@ class FakeBinanceUsdmExchange:
             "type": "MARKET",
             "reduceOnly": reduce_only,
             "updateTime": now_ms,
-            "commission": f"{fee:.8f}",
-            "realizedPnl": f"{realized_pnl:.8f}",
         }
+        self.user_trades.append(
+            {
+                "id": self._trade_seq,
+                "orderId": self._order_seq,
+                "symbol": symbol,
+                "side": side,
+                "price": f"{exec_price:.8f}",
+                "qty": f"{quantity:.8f}",
+                "quoteQty": f"{notional:.8f}",
+                "commission": f"{fee:.8f}",
+                "commissionAsset": "USDT",
+                "realizedPnl": f"{realized_pnl:.8f}",
+                "time": now_ms,
+            }
+        )
         self.orders_by_client_id[client_order_id] = order
         self.submitted_orders.append(order)
         return order
@@ -413,6 +432,10 @@ class FakeBinanceUsdmExchange:
                 idx += 1
                 if idx >= 1000:
                     break
+            if kline_rows:
+                self.latest_market_time_ms = max(
+                    self.latest_market_time_ms, int(kline_rows[-1][6]) + 1
+                )
             return _json_response(kline_rows, url=request.url, headers=weight_headers)
 
         if path == "/fapi/v1/fundingRate":
@@ -426,7 +449,7 @@ class FakeBinanceUsdmExchange:
                     "bidQty": "10.0",
                     "askPrice": f"{self.bbo_prices[sym][1]:.8f}",
                     "askQty": "10.0",
-                    "time": HOUR_MS,
+                    "time": self.latest_market_time_ms,
                 }
                 for sym in self.symbols
             ]
@@ -440,7 +463,7 @@ class FakeBinanceUsdmExchange:
                     "indexPrice": f"{self.mark_prices[sym]:.8f}",
                     "lastFundingRate": "0.0001",
                     "nextFundingTime": 8 * HOUR_MS,
-                    "time": HOUR_MS,
+                    "time": self.latest_market_time_ms,
                 }
                 for sym in self.symbols
             ]
@@ -560,6 +583,17 @@ class FakeBinanceUsdmExchange:
                 and (req_sym is None or row["symbol"] == req_sym)
             ]
             return _json_response(filtered, url=request.url, headers=weight_headers)
+
+        if path == "/fapi/v1/userTrades" and request.method == "GET":
+            req_sym = request.params.get("symbol", "").upper()
+            req_order_id = request.params.get("orderId")
+            matched_trades = [
+                tr
+                for tr in self.user_trades
+                if tr["symbol"] == req_sym
+                and (req_order_id is None or str(tr["orderId"]) == str(req_order_id))
+            ]
+            return _json_response(matched_trades, url=request.url, headers=weight_headers)
 
         if path == "/fapi/v1/order" and request.method == "GET":
             cid = request.params.get("origClientOrderId", "")
@@ -1485,3 +1519,422 @@ def test_cli_trade_canary_and_live_run_pure_cpu_and_never_leak_credentials(
         assert TEST_API_SECRET.encode("utf-8") not in raw_bytes
 
     assert sys.modules.get("torch") is None
+
+
+def test_live_broker_reconciles_real_binance_order_fees_and_realized_pnl_via_user_trades(
+    tmp_path: Path,
+) -> None:
+    """Real Binance /fapi/v1/order omits commission & realizedPnl; fetch via /fapi/v1/userTrades."""
+    clock = ManualClock(datetime(2026, 3, 1, 1, 0, 5, tzinfo=UTC))
+    exchange = FakeBinanceUsdmExchange(wallet_balance=10_000.0, taker_fee_rate=0.0005)
+    with SQLiteAuditLedger(tmp_path / "live_trades.sqlite") as ledger:
+        ledger.initialize_or_load(
+            mode="live",
+            portfolio_config=_make_seed_portfolio(),
+            initial_equity=10_000.0,
+            now_ms=clock.now_ms(),
+        )
+        broker, _http = _make_live_broker(
+            exchange,
+            clock=clock,
+            ledger=ledger,
+            mode="live",
+            config=LiveBrokerConfig(
+                mode="live",
+                reconciliation_equity_tolerance_usdt=0.5,
+                reconciliation_equity_tolerance_ratio=0.0001,
+            ),
+        )
+        broker.run_preflight()
+
+        # Open 0.1 BTC @ ~50,005 (notional ~5,000, fee ~2.5 USDT > 0.5 tol)
+        r1 = broker.execute_target_exposures(HOUR_MS, {"BTCUSDT": 0.50})
+        assert len(r1.fills) == 1
+        assert r1.fills[0].fee > 2.0
+        assert broker.reconcile().in_sync is True
+
+        # Price rallies +10% (50,000 -> 55,000) -> closing realizes ~+500 USDT PnL + ~2.75 fee!
+        exchange.mark_prices["BTCUSDT"] = 55_000.0
+        exchange.bbo_prices["BTCUSDT"] = (54_995.0, 55_005.0)
+        clock.advance(3600.0)
+        r2 = broker.execute_target_exposures(2 * HOUR_MS, {"BTCUSDT": 0.0})
+        assert len(r2.fills) == 1
+        assert r2.fills[0].realized_pnl > 400.0
+        assert r2.fills[0].fee > 2.0
+        recon = broker.reconcile()
+        assert recon.in_sync is True, recon.notes
+        snap = broker.get_account_snapshot()
+        assert snap.cumulative_realized_pnl == pytest.approx(r2.fills[0].realized_pnl, abs=1e-6)
+        assert snap.cumulative_fees == pytest.approx(r1.fills[0].fee + r2.fills[0].fee, abs=1e-6)
+
+
+def test_live_kill_switch_flatten_does_not_duplicate_fills_in_sqlite(tmp_path: Path) -> None:
+    """Kill-Switch flatten with live on_fill persistence must store exact fill count in SQLite."""
+    bar1_ms = 40 * HOUR_MS
+    bar2_ms = 41 * HOUR_MS
+    clock = ManualClock(datetime.fromtimestamp((bar1_ms + 5_000) / 1000.0, tz=UTC))
+    exchange = FakeBinanceUsdmExchange(wallet_balance=10_000.0)
+    ledger_path = tmp_path / "live_ks_dedup.sqlite"
+    portfolio = _make_live_portfolio_4_contracts()
+    environ = {"BINANCE_API_KEY": TEST_API_KEY, "BINANCE_API_SECRET": TEST_API_SECRET}
+
+    # Bar 1: Open 4 positions cleanly.
+    cfg = LiveRunConfig(
+        mode="live",
+        ledger_path=ledger_path,
+        symbols=exchange.symbols,
+        endpoints=DataEndpoints(rest_base_url=BASE_URL),
+        warmup_bars=30,
+        once=True,
+        max_bars=1,
+        broker=LiveBrokerConfig(mode="live"),
+        kill_switch=KillSwitchConfig(
+            drawdown_kill_threshold=0.25,
+            flatten_on_kill_switch=True,
+        ),
+    )
+    res1 = run_live_trading(
+        portfolio,
+        cfg,
+        http=InMemoryHttpTransport(exchange.handle),
+        clock=clock,
+        environ=environ,
+    )
+    assert res1.processed_bars == 1
+    open_fill_count = len(exchange.submitted_orders)
+    assert open_fill_count == 4
+
+    # Bar 2: Simulate 30% hard drawdown -> Kill-Switch triggers and flattens all 4 open positions.
+    exchange.wallet_balance = 6_900.0
+    clock.set_time(datetime.fromtimestamp((bar2_ms + 5_000) / 1000.0, tz=UTC))
+    res2 = run_live_trading(
+        portfolio,
+        cfg,
+        http=InMemoryHttpTransport(exchange.handle),
+        clock=clock,
+        environ=environ,
+    )
+    assert res2.status.kill_switch_active is True
+    assert res2.status.kill_switch_reason == "hard_drawdown"
+    assert res2.status.positions == ()
+    assert len(exchange.submitted_orders) == 8
+
+    # SQLite fills table must have EXACTLY 8 rows (4 opens + 4 flattens), ZERO duplicates!
+    with SQLiteAuditLedger(ledger_path, read_only=True) as audit_ledger:
+        all_fills = audit_ledger.load_fills()
+    assert len(all_fills) == 8
+    assert sum(1 for f in all_fills if f.reason == "kill_switch") == 4
+
+
+def test_live_funding_grace_window_captures_post_hour_settlement_and_deduplicates(
+    tmp_path: Path,
+) -> None:
+    """Binance FUNDING_FEE records arriving at bar_ms + 2345 ms must be captured & deduplicated."""
+    bar_ms = 8 * HOUR_MS
+    clock = ManualClock(datetime.fromtimestamp((bar_ms + 10_000) / 1000.0, tz=UTC))
+    exchange = FakeBinanceUsdmExchange(wallet_balance=10_000.0)
+    exchange.funding_income.append(
+        {
+            "tranId": "fund_post_boundary_1",
+            "symbol": "BTCUSDT",
+            "incomeType": "FUNDING_FEE",
+            "income": "-2.75",
+            "asset": "USDT",
+            "time": bar_ms + 2_345,
+        }
+    )
+
+    with SQLiteAuditLedger(tmp_path / "live_funding_grace.sqlite") as ledger:
+        ledger.initialize_or_load(
+            mode="live",
+            portfolio_config=_make_seed_portfolio(),
+            initial_equity=10_000.0,
+            now_ms=clock.now_ms(),
+        )
+        broker, _http = _make_live_broker(exchange, clock=clock, ledger=ledger, mode="live")
+        broker.run_preflight()
+
+        exchange.wallet_balance -= 2.75
+        events = broker.settle_funding(bar_ms, ())
+        assert len(events) == 1
+        assert events[0].symbol == "BTCUSDT"
+        assert events[0].cash_flow == pytest.approx(-2.75)
+        assert events[0].funding_time_ms == bar_ms
+        assert broker.reconcile().in_sync is True
+
+        # Repeating settle_funding on the same bar or next bar must NOT double-count!
+        assert broker.settle_funding(bar_ms, ()) == ()
+        clock.advance(3600.0)
+        assert broker.settle_funding(bar_ms + HOUR_MS, ()) == ()
+
+
+def test_mid_rebalance_crash_recovery_handles_reduction_reversal_and_restores_cumulative_fees_pnl(
+    tmp_path: Path,
+) -> None:
+    """Crash recovery must check red/close/open legs and preserve exact cumulative fees & PnL."""
+    bar1_ms = 40 * HOUR_MS
+    bar2_ms = 41 * HOUR_MS
+    clock = ManualClock(datetime.fromtimestamp((bar1_ms + 5_000) / 1000.0, tz=UTC))
+    exchange = FakeBinanceUsdmExchange(wallet_balance=10_000.0, taker_fee_rate=0.0005)
+    ledger_path = tmp_path / "live_recovery_legs.sqlite"
+    portfolio = _make_live_portfolio_4_contracts()
+
+    with SQLiteAuditLedger(ledger_path) as ledger:
+        ledger.initialize_or_load(
+            mode="live",
+            portfolio_config=portfolio,
+            initial_equity=10_000.0,
+            now_ms=clock.now_ms(),
+        )
+        broker1, _ = _make_live_broker(exchange, clock=clock, ledger=ledger, mode="live")
+        broker1.run_preflight()
+        # Bar 1: Open BTC long (+0.30) and ETH short (-0.30).
+        r1 = broker1.execute_target_exposures(bar1_ms, {"BTCUSDT": 0.30, "ETHUSDT": -0.30})
+        assert len(r1.fills) == 2
+        # Commit bar 1 to SQLite cleanly.
+        from alphagpt_binance.execution.ledger import DecisionBarCommit
+
+        ledger.commit_decision_bar(
+            DecisionBarCommit(
+                decision_bar_ms=bar1_ms,
+                account=broker1.get_account_snapshot(),
+                positions=broker1.get_positions(),
+                fills=r1.fills,
+                funding_events=(),
+                attribution=None,
+                rebalanced=True,
+                bar_fees=sum(f.fee for f in r1.fills),
+                bar_slippage_cost=sum(f.slippage_cost for f in r1.fills),
+                bar_funding_pnl=0.0,
+                bar_turnover=0.6,
+                vol_scale=1.0,
+                drawdown_scale=1.0,
+                liquidation_clearance=0.0,
+                prev_equity=broker1.get_account_snapshot().equity,
+                lagged_returns=(),
+                engine_state={},
+                now_ms=clock.now_ms(),
+                fill_order_ids=r1.fill_order_ids,
+            )
+        )
+
+    # Bar 2: Reduce BTC (+0.30 -> +0.10, leg="red"), flatten ETH (-0.30 -> 0.0, leg="close").
+    # Price moved so realized PnL is non-zero! Crash right after the 1st leg fills on Binance!
+    exchange.mark_prices["BTCUSDT"] = 52_000.0
+    exchange.bbo_prices["BTCUSDT"] = (51_995.0, 52_005.0)
+    clock.set_time(datetime.fromtimestamp((bar2_ms + 5_000) / 1000.0, tz=UTC))
+    exchange.crash_after_orders = len(exchange.submitted_orders) + 1  # crash after BTC "red" leg!
+
+    with SQLiteAuditLedger(ledger_path) as ledger2:
+        targets_bar2 = {"BTCUSDT": 0.10, "ETHUSDT": 0.0}
+        ledger2.begin_rebalance(
+            decision_bar_ms=bar2_ms,
+            target_exposures=targets_bar2,
+            now_ms=clock.now_ms(),
+        )
+        broker2, _ = _make_live_broker(exchange, clock=clock, ledger=ledger2, mode="live")
+        broker2.run_preflight()
+        with pytest.raises(RuntimeError, match="Simulated mid-rebalance process crash"):
+            broker2.execute_target_exposures(bar2_ms, targets_bar2)
+
+    assert len(exchange.submitted_orders) == 3  # 2 from bar1 + 1 BTC "red" leg from bar2
+    btc_qty_after_crash = exchange.positions["BTCUSDT"].quantity
+
+    # Restart cleanly (crash cleared): recover bar 2 -> MUST NOT re-submit BTC "red" leg!
+    exchange.crash_after_orders = None
+    with SQLiteAuditLedger(ledger_path) as ledger3:
+
+        def _persist(fill: Any, ex_id: str, cl_id: str) -> None:
+            ledger3.record_fill_if_new(
+                fill,
+                exchange_order_id=ex_id or None,
+                client_order_id=cl_id or None,
+                now_ms=clock.now_ms(),
+            )
+
+        http3 = InMemoryHttpTransport(exchange.handle)
+        creds = load_binance_credentials(
+            {"BINANCE_API_KEY": TEST_API_KEY, "BINANCE_API_SECRET": TEST_API_SECRET}
+        )
+        gw3 = BinanceUsdmGateway(
+            http=http3,
+            clock=clock,
+            credentials=creds,
+            config=BinanceUsdmConfig(rest_base_url=BASE_URL),
+        )
+        broker3 = BinanceLiveBroker(
+            gateway=gw3,
+            http=http3,
+            clock=clock,
+            specs=_make_specs(exchange),
+            endpoints=DataEndpoints(rest_base_url=BASE_URL),
+            config=LiveBrokerConfig(mode="live"),
+            ledger=ledger3,
+            on_fill=_persist,
+        )
+        state3 = ledger3.load_state()
+        assert state3 is not None
+        broker3.restore_accounting_state(
+            decision_bar_ms=state3.last_decision_bar_ms,
+            peak_equity=state3.peak_equity,
+            cumulative_fees=state3.cumulative_fees,
+            cumulative_slippage_cost=state3.cumulative_slippage_cost,
+            cumulative_funding_pnl=state3.cumulative_funding_pnl,
+            cumulative_realized_pnl=state3.cumulative_realized_pnl,
+        )
+        broker3.run_preflight()
+        r2_rec = broker3.execute_target_exposures(
+            bar2_ms,
+            {"BTCUSDT": 0.10, "ETHUSDT": 0.0},
+            recovering_in_progress=True,
+        )
+        assert len(exchange.submitted_orders) == 4  # Only ETH close leg submitted!
+        assert exchange.positions["BTCUSDT"].quantity == pytest.approx(btc_qty_after_crash)
+        assert abs(exchange.positions["ETHUSDT"].quantity) <= 1e-12
+        assert len(r2_rec.fills) == 1 and r2_rec.fills[0].symbol == "ETHUSDT"
+        assert broker3.reconcile().in_sync is True
+
+        # Exact cumulative fees & realized PnL across ALL 4 trades!
+        expected_total_fees = sum(float(tr["commission"]) for tr in exchange.user_trades)
+        expected_total_rpnl = sum(float(tr["realizedPnl"]) for tr in exchange.user_trades)
+        snap3 = broker3.get_account_snapshot()
+        assert snap3.cumulative_fees == pytest.approx(expected_total_fees, abs=1e-6)
+        assert snap3.cumulative_realized_pnl == pytest.approx(expected_total_rpnl, abs=1e-6)
+
+
+def test_crash_recovery_after_next_decision_bar_closed_recovers_fills_and_rebalances_fresh_bar(
+    tmp_path: Path,
+) -> None:
+    """Restarting AFTER T+1h has closed when bar T was in_progress must recover cleanly."""
+    bar_t_ms = 40 * HOUR_MS
+    bar_t1_ms = 41 * HOUR_MS
+    clock = ManualClock(datetime.fromtimestamp((bar_t_ms + 5_000) / 1000.0, tz=UTC))
+    exchange = FakeBinanceUsdmExchange(wallet_balance=10_000.0, crash_after_orders=2)
+    ledger_path = tmp_path / "live_recovery_next_bar.sqlite"
+    portfolio = FactorPortfolioConfig(
+        name="live_next_bar_recovery",
+        factors=(FactorWeight(factor=get_seed_factor("momentum_24h"), weight=1.0),),
+        rebalance_cadence_hours=4,  # T+1h is NOT a regular 4h cadence bar -> forces recovery check!
+        risk_envelope=RiskEnvelopeConfig(
+            base_gross_leverage=0.8,
+            max_gross_leverage=1.0,
+            max_single_exposure=0.25,
+            no_trade_band=0.01,
+        ),
+    )
+    environ = {"BINANCE_API_KEY": TEST_API_KEY, "BINANCE_API_SECRET": TEST_API_SECRET}
+
+    live_cfg = LiveRunConfig(
+        mode="live",
+        ledger_path=ledger_path,
+        symbols=exchange.symbols,
+        endpoints=DataEndpoints(rest_base_url=BASE_URL),
+        warmup_bars=30,
+        once=True,
+        max_bars=1,
+        broker=LiveBrokerConfig(mode="live"),
+    )
+
+    # Run 1 at bar T=40h (which IS a 4h cadence bar): crashes after 2 of 4 legs fill on exchange.
+    with pytest.raises(RuntimeError, match="Simulated mid-rebalance process crash"):
+        run_live_trading(
+            portfolio,
+            live_cfg,
+            http=InMemoryHttpTransport(exchange.handle),
+            clock=clock,
+            environ=environ,
+        )
+    assert len(exchange.submitted_orders) == 2
+
+    # Process stays down past T+1h (41h): restarts at 41h + 5s!
+    exchange.crash_after_orders = None
+    clock.set_time(datetime.fromtimestamp((bar_t1_ms + 5_000) / 1000.0, tz=UTC))
+    result = run_live_trading(
+        portfolio,
+        live_cfg,
+        http=InMemoryHttpTransport(exchange.handle),
+        clock=clock,
+        environ=environ,
+    )
+
+    assert result.processed_bars == 1
+    assert result.bar_reports[0].decision_bar_ms == bar_t1_ms
+    assert result.bar_reports[0].recovered_from_crash is True
+    assert result.reconciliation.in_sync is True
+    assert result.status.last_decision_bar_ms == bar_t1_ms
+    assert result.status.in_progress_decision_bar_ms is None
+    # All 4 contracts are now properly positioned (no half-rebalanced leftover state).
+    assert len(result.status.positions) == 4
+    # Pre-crash bar T fills AND bar T+1h fills are all audited in SQLite with exact cumulative fees!
+    expected_total_fees = sum(float(tr["commission"]) for tr in exchange.user_trades)
+    assert result.status.cumulative_fees == pytest.approx(expected_total_fees, abs=1e-6)
+    with SQLiteAuditLedger(ledger_path, read_only=True) as audit_ledger:
+        audited_fills = audit_ledger.load_fills()
+    assert len(audited_fills) == len(exchange.submitted_orders)
+
+
+def test_live_runner_consumes_user_data_stream_and_reconnects_on_listen_key_expired(
+    tmp_path: Path,
+) -> None:
+    """Live runner must consume user_stream events, log them, and recreate listenKey on expiry."""
+    bar_ms = 40 * HOUR_MS
+    clock = ManualClock(datetime.fromtimestamp((bar_ms + 5_000) / 1000.0, tz=UTC))
+    exchange = FakeBinanceUsdmExchange(wallet_balance=10_000.0)
+    ledger_path = tmp_path / "live_user_stream.sqlite"
+    portfolio = _make_live_portfolio_4_contracts()
+    log_stream = io.StringIO()
+
+    user_stream = InMemoryUserDataStream(
+        [
+            UserOrderUpdateEvent(
+                symbol="BTCUSDT",
+                client_order_id="agpt_open_test",
+                exchange_order_id="1001",
+                side="BUY",
+                status="FILLED",
+                order_type="MARKET",
+                reduce_only=False,
+                executed_qty=0.05,
+                avg_price=50_005.0,
+                commission=1.25,
+                realized_pnl=0.0,
+                event_time_ms=bar_ms,
+            ),
+            UserAccountUpdateEvent(
+                event_time_ms=bar_ms + 10,
+                wallet_balances={"USDT": 9_998.75},
+                positions={"BTCUSDT": (0.05, 50_005.0)},
+            ),
+            UserListenKeyExpiredEvent(event_time_ms=bar_ms + 20),
+        ]
+    )
+
+    cfg = LiveRunConfig(
+        mode="live",
+        ledger_path=ledger_path,
+        symbols=exchange.symbols,
+        endpoints=DataEndpoints(rest_base_url=BASE_URL),
+        warmup_bars=30,
+        once=True,
+        max_bars=1,
+        broker=LiveBrokerConfig(mode="live"),
+    )
+    result = run_live_trading(
+        portfolio,
+        cfg,
+        http=InMemoryHttpTransport(exchange.handle),
+        clock=clock,
+        environ={"BINANCE_API_KEY": TEST_API_KEY, "BINANCE_API_SECRET": TEST_API_SECRET},
+        user_stream=user_stream,
+        log_stream=log_stream,
+    )
+    assert result.processed_bars == 1
+    # Initial listenKey + re-created listenKey after UserListenKeyExpiredEvent!
+    assert len(exchange.listen_keys_created) == 2
+    assert user_stream.listen_key == exchange.listen_keys_created[1]
+    assert exchange.listen_keys_closed == [exchange.listen_keys_created[1]]
+
+    log_text = log_stream.getvalue()
+    assert "user_stream_order_update" in log_text
+    assert "user_stream_account_update" in log_text
+    assert "user_stream_listen_key_expired" in log_text

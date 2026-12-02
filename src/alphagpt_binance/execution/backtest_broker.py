@@ -24,7 +24,7 @@ from alphagpt_binance.execution.broker import (
     ReconciliationReport,
     compute_dynamic_slippage_frac,
     compute_maintenance_margin,
-    quantize_step_size,
+    plan_target_exposure_legs,
 )
 
 _QTY_EPS: float = 1e-12
@@ -527,118 +527,42 @@ class BacktestBroker:
                 )
 
             ref_price = state.close
-            sym_reason: FillReason = "force_flatten" if sym in force_set else reason
-
-            # Case 1: Full close / flatten (exempt from minNotional via reduceOnly).
-            if abs(target_exp) <= _QTY_EPS:
-                if abs(cur_qty) <= _QTY_EPS:
-                    continue
-                close_signed = -cur_qty
-                exec_price = self._execution_price(
-                    state,
-                    abs(close_signed) * ref_price,
-                    is_buy=close_signed > 0.0,
-                    symbol=sym,
-                )
-                fills.append(
-                    self._apply_fill(
-                        decision_bar_ms=self._decision_bar_ms,
-                        symbol=sym,
-                        signed_qty=close_signed,
-                        reference_price=ref_price,
-                        execution_price=exec_price,
-                        reduce_only=True,
-                        reason=sym_reason,
-                    )
-                )
-                continue
-
-            raw_target_qty = (target_exp * ref_equity) / ref_price
-            target_sign = 1.0 if raw_target_qty > 0.0 else -1.0
-
-            # Case 2: Reversal (opposite signs) -> bilateral close + open legs.
-            if abs(cur_qty) > _QTY_EPS and (cur_qty * target_sign < 0.0):
-                open_qty = quantize_step_size(abs(raw_target_qty), spec.step_size)
-                open_valid = True
-                if open_qty <= 0.0 or open_qty < spec.min_qty:
-                    open_valid = False
-                    skipped_step_size.append(sym)
-                elif open_qty * ref_price < spec.min_notional:
-                    open_valid = False
-                    skipped_min_notional.append(sym)
-
-                total_order_qty = abs(cur_qty) + (open_qty if open_valid else 0.0)
-                exec_price = self._execution_price(
-                    state,
-                    total_order_qty * ref_price,
-                    is_buy=target_sign > 0.0,
-                    symbol=sym,
-                )
-                # Leg 1: reduceOnly closing leg
-                fills.append(
-                    self._apply_fill(
-                        decision_bar_ms=self._decision_bar_ms,
-                        symbol=sym,
-                        signed_qty=-cur_qty,
-                        reference_price=ref_price,
-                        execution_price=exec_price,
-                        reduce_only=True,
-                        reason=sym_reason,
-                    )
-                )
-                # Leg 2: opening leg in opposite direction
-                if open_valid:
-                    fills.append(
-                        self._apply_fill(
-                            decision_bar_ms=self._decision_bar_ms,
-                            symbol=sym,
-                            signed_qty=target_sign * open_qty,
-                            reference_price=ref_price,
-                            execution_price=exec_price,
-                            reduce_only=False,
-                            reason=sym_reason,
-                        )
-                    )
-                continue
-
-            # Case 3: Opening from flat, increasing, or partially reducing same-side position.
-            quantized_target_abs = quantize_step_size(abs(raw_target_qty), spec.step_size)
-            quantized_target = target_sign * quantized_target_abs
-            delta_signed = quantized_target - cur_qty
-            if abs(delta_signed) <= _QTY_EPS:
-                continue
-
-            is_reducing = abs(cur_qty) > _QTY_EPS and (cur_qty * delta_signed < 0.0)
-            order_qty = quantize_step_size(abs(delta_signed), spec.step_size)
-            if is_reducing and abs(abs(delta_signed) - abs(cur_qty)) <= _QTY_EPS:
-                order_qty = abs(cur_qty)
-
-            if order_qty <= 0.0 or (not is_reducing and order_qty < spec.min_qty):
+            plan = plan_target_exposure_legs(
+                symbol=sym,
+                target_exposure=target_exp,
+                current_quantity=cur_qty,
+                reference_equity=ref_equity,
+                reference_price=ref_price,
+                spec=spec,
+                is_forced_flatten=sym in force_set,
+                reason=reason,
+            )
+            if plan.skipped_step_size:
                 skipped_step_size.append(sym)
-                continue
-
-            if not is_reducing and (order_qty * ref_price) < spec.min_notional:
+            if plan.skipped_min_notional:
                 skipped_min_notional.append(sym)
+            if not plan.legs:
                 continue
 
-            signed_order = order_qty if delta_signed > 0.0 else -order_qty
+            total_notional = sum(leg.quantity for leg in plan.legs) * ref_price
             exec_price = self._execution_price(
                 state,
-                order_qty * ref_price,
-                is_buy=signed_order > 0.0,
+                total_notional,
+                is_buy=plan.legs[0].signed_quantity > 0.0,
                 symbol=sym,
             )
-            fills.append(
-                self._apply_fill(
-                    decision_bar_ms=self._decision_bar_ms,
-                    symbol=sym,
-                    signed_qty=signed_order,
-                    reference_price=ref_price,
-                    execution_price=exec_price,
-                    reduce_only=is_reducing,
-                    reason=sym_reason,
+            for leg in plan.legs:
+                fills.append(
+                    self._apply_fill(
+                        decision_bar_ms=self._decision_bar_ms,
+                        symbol=sym,
+                        signed_qty=leg.signed_quantity,
+                        reference_price=ref_price,
+                        execution_price=exec_price,
+                        reduce_only=leg.reduce_only,
+                        reason=leg.reason,
+                    )
                 )
-            )
 
         snap_after = self.get_account_snapshot()
         if not self._liquidated and snap_after.equity > self._peak_equity:

@@ -31,6 +31,10 @@ from alphagpt_binance.data.sources import (
     fetch_rest_metrics_5m,
 )
 from alphagpt_binance.data.store import ParquetMarketStore
+from alphagpt_binance.data.universe import (
+    UniverseConfig,
+    build_dynamic_universe_from_bars,
+)
 from alphagpt_binance.data.validation import aggregate_metrics_5m_to_1h, snap_settlement_hour_ms
 from alphagpt_binance.execution.broker import (
     BarMarketState,
@@ -83,6 +87,11 @@ class DecisionBarSnapshot:
     event_received_at_ms: int = 0
 
 
+_DELISTING_STATUSES: frozenset[str] = frozenset(
+    {"SETTLING", "PRE_DELIVERING", "DELIVERING", "CLOSE", "DELIVERED", "DELISTED"}
+)
+
+
 @dataclass(frozen=True, slots=True)
 class PublicMainnetFeedConfig:
     """Configuration for the pure-CPU public Mainnet market feed (zero private keys)."""
@@ -95,6 +104,8 @@ class PublicMainnetFeedConfig:
     poll_interval_seconds: float = 5.0
     max_history_bars: int = 720
     once: bool = False
+    use_dynamic_universe: bool | None = None
+    universe_config: UniverseConfig = field(default_factory=UniverseConfig)
 
 
 @dataclass(slots=True)
@@ -170,8 +181,27 @@ class PublicMainnetFeed:
         self._latest_mark: dict[str, MarkPriceEvent] = {}
         self._pending_stream_klines: dict[int, dict[str, ClosedKlineEvent]] = {}
         self._last_polled_bar_ms: int = 0
+        self._last_emitted_bar_ms: int = 0
         self._last_event_received_at_ms: int = 0
+        self._overdue_bar_since_ms: int | None = None
+        self._stream_exhausted: bool = False
         self._bootstrapped: bool = False
+
+        self._use_dynamic_universe: bool = (
+            bool(self._config.use_dynamic_universe)
+            if self._config.use_dynamic_universe is not None
+            else (self._config.symbols is None)
+        )
+        ucfg = self._config.universe_config
+        min_universe_bars = (
+            max(ucfg.min_listing_days, ucfg.volume_lookback_days) * 24 + 168
+            if self._use_dynamic_universe
+            else 0
+        )
+        self._effective_max_history_bars: int = max(
+            self._config.max_history_bars,
+            min_universe_bars,
+        )
 
     @property
     def symbols(self) -> tuple[str, ...]:
@@ -188,6 +218,24 @@ class PublicMainnetFeed:
     @property
     def last_event_received_at_ms(self) -> int:
         return self._last_event_received_at_ms
+
+    @property
+    def is_exhausted(self) -> bool:
+        """True when a finite stream reached explicit EOF (distinct from transient timeouts)."""
+        if self._stream is not None:
+            return self._stream_exhausted or bool(getattr(self._stream, "is_exhausted", False))
+        return False
+
+    def freshness_reference_ms(self) -> tuple[int, int] | None:
+        """Return `(event_received_at_ms, decision_bar_ms)` when feed silence should be checked."""
+        if self._stream is not None:
+            if not self.is_exhausted and self._last_event_received_at_ms > 0:
+                ref_bar = self._last_emitted_bar_ms or self._last_polled_bar_ms
+                return self._last_event_received_at_ms, ref_bar
+            return None
+        if self._overdue_bar_since_ms is not None:
+            return self._overdue_bar_since_ms, self._overdue_bar_since_ms
+        return None
 
     def bootstrap(self, *, resume_from_bar_ms: int = 0) -> None:
         """Load public contract metadata and causal warmup history."""
@@ -238,8 +286,14 @@ class PublicMainnetFeed:
         self._bars_by_symbol = {sym: {} for sym in resolved_symbols}
         self._funding_by_symbol = {sym: {} for sym in resolved_symbols}
 
+        effective_warmup = self._config.warmup_bars
+        if self._use_dynamic_universe and effective_warmup > 0:
+            ucfg = self._config.universe_config
+            required_warmup = max(ucfg.min_listing_days, ucfg.volume_lookback_days) * 24 + 168
+            effective_warmup = max(effective_warmup, required_warmup)
+
         latest_closed_ms = (now_ms // HOUR_MS) * HOUR_MS
-        if self._config.warmup_bars > 0:
+        if effective_warmup > 0:
             if self._stream is not None:
                 warmup_end_ms = resume_from_bar_ms if resume_from_bar_ms > 0 else latest_closed_ms
             else:
@@ -251,7 +305,7 @@ class PublicMainnetFeed:
                     warmup_end_ms = max(0, latest_closed_ms - HOUR_MS)
 
             if warmup_end_ms > 0:
-                warmup_start_open_ms = max(0, warmup_end_ms - self._config.warmup_bars * HOUR_MS)
+                warmup_start_open_ms = max(0, warmup_end_ms - effective_warmup * HOUR_MS)
                 self._load_warmup_history(
                     start_open_ms=warmup_start_open_ms,
                     end_decision_bar_ms=warmup_end_ms,
@@ -503,12 +557,70 @@ class PublicMainnetFeed:
         self._trim_history(symbol)
 
     def _trim_history(self, symbol: str) -> None:
-        max_bars = self._config.max_history_bars
+        max_bars = self._effective_max_history_bars
         bars = self._bars_by_symbol[symbol]
         if max_bars > 0 and len(bars) > max_bars:
             sorted_keys = sorted(bars)
             for old_key in sorted_keys[: len(sorted_keys) - max_bars]:
                 del bars[old_key]
+
+    def _apply_universe_and_delisting_rules(
+        self,
+        *,
+        decision_bar_ms: int,
+        sorted_bars: npt.NDArray[np.int64],
+        universe_mask: npt.NDArray[np.bool_],
+    ) -> tuple[npt.NDArray[np.bool_], tuple[str, ...]]:
+        """Apply causal dynamic Universe rules and impending delisting checks."""
+        delisting_lead_ms = self._config.universe_config.delisting_lead_hours * HOUR_MS
+        force_flatten: set[str] = set()
+        effective_mask = universe_mask.copy()
+
+        if self._use_dynamic_universe:
+            bars_input: dict[str, tuple[npt.NDArray[np.int64], npt.NDArray[np.float64]]] = {}
+            for sym in self._symbols:
+                items = sorted(
+                    (b_ms, row.quote_volume)
+                    for b_ms, row in self._bars_by_symbol[sym].items()
+                    if b_ms <= decision_bar_ms
+                )
+                if items:
+                    bars_input[sym] = (
+                        np.array([it[0] for it in items], dtype=np.int64),
+                        np.array([it[1] for it in items], dtype=np.float64),
+                    )
+            if bars_input:
+                u_res = build_dynamic_universe_from_bars(
+                    bars_input,
+                    self._specs,
+                    self._config.universe_config,
+                    start_ms=int(sorted_bars[0]),
+                    end_ms=decision_bar_ms,
+                )
+                aligned_tradable = (
+                    u_res.tradable_mask.reindex(index=sorted_bars, columns=list(self._symbols))
+                    .fillna(False)
+                    .to_numpy(dtype=bool)
+                )
+                effective_mask = effective_mask & aligned_tradable
+                if decision_bar_ms in u_res.force_flatten_mask.index:
+                    force_flatten.update(u_res.force_flatten_at(decision_bar_ms))
+
+        # Always enforce impending delisting / settling status checks even in fixed-symbol mode.
+        t_idx = sorted_bars.size - 1
+        for col_idx, sym in enumerate(self._symbols):
+            spec = self._specs.get(sym)
+            if spec is None:
+                continue
+            delivery_ms = spec.delivery_date_ms
+            is_delisting = (
+                delivery_ms is not None and decision_bar_ms + delisting_lead_ms >= delivery_ms
+            ) or (spec.status.upper() in _DELISTING_STATUSES)
+            if is_delisting:
+                effective_mask[t_idx, col_idx] = False
+                force_flatten.add(sym)
+
+        return effective_mask, tuple(sorted(force_flatten))
 
     def _build_snapshot_for_bar(
         self,
@@ -583,11 +695,17 @@ class PublicMainnetFeed:
                     mark_low=cur_row.mark_low if 0.0 < cur_row.mark_low <= mc_val else mc_val,
                 )
 
+        effective_mask, force_flatten_syms = self._apply_universe_and_delisting_rules(
+            decision_bar_ms=decision_bar_ms,
+            sorted_bars=sorted_bars,
+            universe_mask=universe_mask,
+        )
+
         panel = FactorPanel(
             decision_bars_ms=sorted_bars,
             symbols=self._symbols,
             fields=fields_arrays,
-            universe_mask=universe_mask,
+            universe_mask=effective_mask,
         )
 
         # Collect Funding Settlement events in (prev_bar_ms, decision_bar_ms] like BacktestBroker.
@@ -615,13 +733,14 @@ class PublicMainnetFeed:
             if cached_bbo is not None:
                 bbo_snapshot[sym] = cached_bbo
 
+        self._last_emitted_bar_ms = decision_bar_ms
         return DecisionBarSnapshot(
             decision_bar_ms=decision_bar_ms,
             panel=panel,
             market_states=MappingProxyType(market_states),
             funding_settlements=tuple(settlements),
             book_tickers=MappingProxyType(bbo_snapshot),
-            force_flatten_symbols=(),
+            force_flatten_symbols=force_flatten_syms,
             event_received_at_ms=event_received_at_ms,
         )
 
@@ -656,7 +775,9 @@ class PublicMainnetFeed:
 
             event = self._stream.next_event(timeout_seconds=self._config.poll_interval_seconds)
             if event is None:
-                if self._pending_stream_klines:
+                stream_done = bool(getattr(self._stream, "is_exhausted", True))
+                self._stream_exhausted = stream_done
+                if stream_done and self._pending_stream_klines:
                     next_bar_ms = min(self._pending_stream_klines)
                     batch = self._pending_stream_klines.pop(next_bar_ms)
                     self._enrich_stream_bar(next_bar_ms, batch)
@@ -666,6 +787,7 @@ class PublicMainnetFeed:
                     )
                 return None
 
+            self._stream_exhausted = False
             self._last_event_received_at_ms = max(
                 self._last_event_received_at_ms,
                 event.event_time_ms if event.event_time_ms > 0 else self._clock.now_ms(),
@@ -679,28 +801,42 @@ class PublicMainnetFeed:
                     event
                 )
 
-    def _refresh_rest_bbo_and_mark(self) -> None:
+    def _refresh_rest_bbo_and_mark(self) -> int:
         endpoints = self._config.endpoints
+        latest_quote_ms = 0
         tickers = fetch_book_tickers(self._http, endpoints, symbols=self._symbols)
         for sym, snap in tickers.items():
+            if snap.time_ms > 0:
+                latest_quote_ms = max(latest_quote_ms, snap.time_ms)
             self._latest_bbo[sym] = BookTickerEvent(
                 symbol=sym,
                 bid_price=snap.bid_price,
                 ask_price=snap.ask_price,
                 bid_qty=snap.bid_qty,
                 ask_qty=snap.ask_qty,
-                event_time_ms=snap.time_ms or self._clock.now_ms(),
+                event_time_ms=snap.time_ms,
             )
         premium = fetch_premium_index(self._http, endpoints, symbols=self._symbols)
         for sym, psnap in premium.items():
+            if psnap.time_ms > 0:
+                latest_quote_ms = max(latest_quote_ms, psnap.time_ms)
             self._latest_mark[sym] = MarkPriceEvent(
                 symbol=sym,
                 mark_price=psnap.mark_price,
                 index_price=psnap.index_price,
                 funding_rate=psnap.last_funding_rate,
                 next_funding_time_ms=psnap.next_funding_time_ms,
-                event_time_ms=psnap.time_ms or self._clock.now_ms(),
+                event_time_ms=psnap.time_ms,
             )
+        return latest_quote_ms
+
+    def _sleep_poll(self, wait_seconds: float) -> None:
+        if wait_seconds <= 0.0:
+            return
+        if self._wait_fn is not None:
+            self._wait_fn(wait_seconds)
+        else:
+            self._clock.sleep(wait_seconds)
 
     def _next_from_rest_poll(self) -> DecisionBarSnapshot | None:
         now_ms = self._clock.now_ms()
@@ -714,6 +850,7 @@ class PublicMainnetFeed:
             target_bar_ms = self._last_polled_bar_ms + HOUR_MS
 
         if target_bar_ms > latest_closed_ms:
+            self._overdue_bar_since_ms = None
             if self._config.once:
                 return None
             wait_seconds = max(
@@ -723,27 +860,39 @@ class PublicMainnetFeed:
                     (target_bar_ms - now_ms) / 1000.0,
                 ),
             )
-            if self._wait_fn is not None:
-                self._wait_fn(wait_seconds)
-            else:
-                self._clock.sleep(wait_seconds)
+            self._sleep_poll(wait_seconds)
             now_ms = self._clock.now_ms()
             latest_closed_ms = (now_ms // HOUR_MS) * HOUR_MS
             if target_bar_ms > latest_closed_ms:
                 return None
 
-        self._refresh_rest_bbo_and_mark()
+        latest_quote_ms = self._refresh_rest_bbo_and_mark()
         for sym in self._symbols:
             self._fetch_rest_range_into_history(
                 symbol=sym,
                 start_open_ms=target_bar_ms - HOUR_MS,
                 end_decision_bar_ms=target_bar_ms,
             )
+
+        has_target_bar = any(target_bar_ms in self._bars_by_symbol[sym] for sym in self._symbols)
+        if not has_target_bar:
+            # Closed bar is overdue/missing on REST: preserve real staleness rather than stamping
+            # clock.now_ms(), sleep one poll interval, and let the runner evaluate Kill-Switch.
+            self._overdue_bar_since_ms = target_bar_ms
+            if not self._config.once:
+                self._sleep_poll(self._config.poll_interval_seconds)
+            return None
+
+        self._overdue_bar_since_ms = None
         self._last_polled_bar_ms = target_bar_ms
-        self._last_event_received_at_ms = self._clock.now_ms()
+        observed_ms = max(target_bar_ms, latest_quote_ms)
+        clamped_ms = (
+            min(observed_ms, self._clock.now_ms()) if self._clock.now_ms() > 0 else observed_ms
+        )
+        self._last_event_received_at_ms = max(self._last_event_received_at_ms, clamped_ms)
         return self._build_snapshot_for_bar(
             target_bar_ms,
-            event_received_at_ms=self._last_event_received_at_ms,
+            event_received_at_ms=clamped_ms,
         )
 
     def next_decision_bar(self) -> DecisionBarSnapshot | None:

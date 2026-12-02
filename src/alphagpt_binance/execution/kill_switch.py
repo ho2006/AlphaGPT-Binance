@@ -389,6 +389,7 @@ class KillSwitchGuard:
                         positions=broker.get_positions(),
                         fills=flatten_fills,
                         now_ms=self._clock.now_ms(),
+                        fill_order_ids=rebal_res.fill_order_ids or None,
                     )
             except Exception as exc:
                 flatten_error = str(exc)

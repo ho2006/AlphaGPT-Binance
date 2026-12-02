@@ -23,6 +23,13 @@ def to_utc_ms(dt: datetime) -> int:
     return (delta.days * 86_400 + delta.seconds) * 1_000 + delta.microseconds // 1_000
 
 
+def format_utc_ms(epoch_ms: int, *, zero_label: str = "none") -> str:
+    """Format integer UTC epoch milliseconds as an ISO-8601 UTC string with trailing 'Z'."""
+    if epoch_ms <= 0:
+        return zero_label
+    return datetime.fromtimestamp(epoch_ms / 1000.0, tz=UTC).isoformat().replace("+00:00", "Z")
+
+
 def _validate_duration(seconds: float) -> float:
     if not math.isfinite(seconds) or seconds < 0.0:
         raise ValueError("Duration must be finite and non-negative")

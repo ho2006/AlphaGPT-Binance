@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Literal
 
-from alphagpt_binance.data.models import ContractSpec, DataEndpoints, MarginBracket
+from alphagpt_binance.data.models import HOUR_MS, ContractSpec, DataEndpoints, MarginBracket
 from alphagpt_binance.data.sources import fetch_book_tickers, fetch_premium_index
 from alphagpt_binance.execution.binance_usdm import (
     BinanceUsdmGateway,
@@ -23,12 +23,13 @@ from alphagpt_binance.execution.broker import (
     FillRecord,
     FundingEvent,
     FundingSettlementInput,
+    OrderLegTag,
     OrderSide,
     PositionSnapshot,
     RebalanceResult,
     ReconciliationReport,
     compute_maintenance_margin,
-    quantize_step_size,
+    plan_target_exposure_legs,
 )
 from alphagpt_binance.execution.ledger import SQLiteAuditLedger
 from alphagpt_binance.execution.observability import (
@@ -39,6 +40,8 @@ from alphagpt_binance.runtime.clock import Clock
 from alphagpt_binance.runtime.http import HttpTransport
 
 LiveMode = Literal["canary", "live"]
+_FUNDING_GRACE_WINDOW_MS: int = 300_000
+_RECOVERY_LEG_TAGS: tuple[OrderLegTag, ...] = ("close", "red", "open")
 
 
 class PreflightViolationError(ExecutionError):
@@ -548,6 +551,13 @@ class BinanceLiveBroker:
         """Return contract trading rules keyed by contract name."""
         return MappingProxyType(dict(self._specs))
 
+    @staticmethod
+    def _bucket_funding_time_ms(raw_time_ms: int) -> int:
+        nearest_hour = ((raw_time_ms + HOUR_MS // 2) // HOUR_MS) * HOUR_MS
+        if abs(raw_time_ms - nearest_hour) <= _FUNDING_GRACE_WINDOW_MS:
+            return nearest_hour
+        return raw_time_ms
+
     def settle_funding(
         self,
         decision_bar_ms: int,
@@ -556,24 +566,35 @@ class BinanceLiveBroker:
         """Pull authoritative `FUNDING_FEE` income records from Binance and deduplicate."""
         bar_ms = int(decision_bar_ms)
         self._decision_bar_ms = max(self._decision_bar_ms, bar_ms)
-        rate_hints: dict[tuple[str, int], FundingSettlementInput] = {
-            (item.symbol, int(item.funding_time_ms)): item for item in settlements
-        }
-        start_ms = max(0, self._last_funding_sync_ms - 8 * 3_600_000)
-        records = self._gateway.get_funding_income(start_time_ms=start_ms, end_time_ms=bar_ms)
+        rate_hints: dict[tuple[str, int], FundingSettlementInput] = {}
+        for item in settlements:
+            raw_ft = int(item.funding_time_ms)
+            rate_hints[(item.symbol, raw_ft)] = item
+            rate_hints[(item.symbol, self._bucket_funding_time_ms(raw_ft))] = item
+
+        start_ms = max(0, self._last_funding_sync_ms - 8 * HOUR_MS)
+        # Include a post-hour grace window so settlements stamped at bar_ms + delta ms
+        # (e.g. 08:00:02.345Z) are captured cleanly on the matching Decision Bar.
+        end_ms = max(bar_ms, min(self._clock.now_ms(), bar_ms + _FUNDING_GRACE_WINDOW_MS))
+        records = self._gateway.get_funding_income(start_time_ms=start_ms, end_time_ms=end_ms)
 
         new_events: list[FundingEvent] = []
         for rec in records:
-            dedup_key = (rec.symbol, rec.time_ms)
-            if dedup_key in self._settled_funding_keys or (
-                rec.tran_id and rec.tran_id in self._settled_tran_ids
+            bucket_ms = self._bucket_funding_time_ms(rec.time_ms)
+            bucket_key = (rec.symbol, bucket_ms)
+            raw_key = (rec.symbol, rec.time_ms)
+            if (
+                bucket_key in self._settled_funding_keys
+                or raw_key in self._settled_funding_keys
+                or (rec.tran_id and rec.tran_id in self._settled_tran_ids)
             ):
                 continue
-            self._settled_funding_keys.add(dedup_key)
+            self._settled_funding_keys.add(bucket_key)
+            self._settled_funding_keys.add(raw_key)
             if rec.tran_id:
                 self._settled_tran_ids.add(rec.tran_id)
 
-            hint = rate_hints.get(dedup_key)
+            hint = rate_hints.get(bucket_key) or rate_hints.get(raw_key)
             pos = self._positions.get(rec.symbol)
             spec = self._specs.get(rec.symbol)
             mark_px = (
@@ -597,7 +618,7 @@ class BinanceLiveBroker:
             new_events.append(
                 FundingEvent(
                     decision_bar_ms=bar_ms,
-                    funding_time_ms=rec.time_ms,
+                    funding_time_ms=bucket_ms,
                     symbol=rec.symbol,
                     position_quantity=qty,
                     mark_price=mark_px,
@@ -611,145 +632,79 @@ class BinanceLiveBroker:
         self._last_funding_sync_ms = max(self._last_funding_sync_ms, bar_ms)
         return tuple(new_events)
 
-    def _plan_legs_for_symbol(
+    def _enrich_order_fee_and_pnl(self, order: ExchangeOrderResult) -> ExchangeOrderResult:
+        """Fetch exact commission & realizedPnl from `/fapi/v1/userTrades` when omitted."""
+        if order.has_fee_and_pnl or not order.order_id or order.executed_qty <= 0.0:
+            return order
+        trades = self._gateway.get_order_trades(symbol=order.symbol, order_id=order.order_id)
+        if not trades:
+            return order
+        total_commission = sum(t.commission for t in trades if t.commission_asset == "USDT")
+        total_realized_pnl = sum(t.realized_pnl for t in trades)
+        return replace(
+            order,
+            commission=total_commission,
+            realized_pnl=total_realized_pnl,
+            has_fee_and_pnl=True,
+        )
+
+    def reconcile_in_progress_orders(
         self,
         *,
         decision_bar_ms: int,
-        symbol: str,
-        target_exp: float,
-        cur_qty: float,
-        ref_equity: float,
-        ref_price: float,
-        spec: ContractSpec,
-        is_forced_flatten: bool,
-        reason: FillReason,
-    ) -> tuple[list[_PlannedLeg], bool, bool]:
-        """Compute quantized legs with exact BacktestBroker/DryRunBroker semantics."""
-        if not math.isfinite(target_exp):
-            raise ExecutionError(f"Non-finite target exposure for {symbol}: {target_exp!r}")
-        if is_forced_flatten:
-            target_exp = 0.0
+        symbols: Sequence[str],
+        ref_prices: Mapping[str, float] | None = None,
+        reason: FillReason = "rebalance",
+    ) -> dict[str, set[str]]:
+        """Reconcile all leg roles (`close`, `red`, `open`) for an interrupted Decision Bar.
 
-        legs: list[_PlannedLeg] = []
-        skipped_step = False
-        skipped_min_notional = False
-
-        # Case 1: Flatten to zero (`reduceOnly=True`, exempt from minNotional).
-        if abs(target_exp) <= 1e-12:
-            if abs(cur_qty) > 1e-12:
-                side: OrderSide = "SELL" if cur_qty > 0.0 else "BUY"
-                leg_reason: FillReason = "force_flatten" if is_forced_flatten else reason
-                qty = abs(cur_qty)
-                legs.append(
-                    _PlannedLeg(
-                        symbol=symbol,
-                        side=side,
-                        quantity=qty,
-                        reduce_only=True,
-                        leg_tag="close",
-                        client_order_id=make_client_order_id(
-                            decision_bar_ms=decision_bar_ms, symbol=symbol, leg="close"
-                        ),
-                        reference_price=ref_price,
-                        estimated_notional=qty * ref_price,
-                        reason=leg_reason,
+        Queries SQLite and Binance (`origClientOrderId` + `/fapi/v1/userTrades`) to ensure any
+        order filled prior to a crash is persisted in the audit ledger and included in cumulative
+        fee/PnL totals without duplicate submission.
+        """
+        bar_ms = int(decision_bar_ms)
+        recorded_cids: set[str] = (
+            self._ledger.load_fill_client_order_ids(decision_bar_ms=bar_ms)
+            if self._ledger is not None
+            else set()
+        )
+        completed_legs: dict[str, set[str]] = {}
+        for raw_sym in symbols:
+            sym = raw_sym.strip().upper()
+            done_tags: set[str] = set()
+            for leg_tag in _RECOVERY_LEG_TAGS:
+                cid = make_client_order_id(decision_bar_ms=bar_ms, symbol=sym, leg=leg_tag)
+                if cid in recorded_cids:
+                    done_tags.add(leg_tag)
+                    continue
+                existing_order = self._gateway.query_order(symbol=sym, client_order_id=cid)
+                if existing_order is not None and existing_order.status == "FILLED":
+                    enriched = self._enrich_order_fee_and_pnl(existing_order)
+                    done_tags.add(leg_tag)
+                    ref_px = (
+                        ref_prices[sym]
+                        if (ref_prices is not None and sym in ref_prices)
+                        else (enriched.avg_price if enriched.avg_price > 0.0 else 0.0)
                     )
-                )
-            return legs, skipped_step, skipped_min_notional
-
-        raw_target_qty = (target_exp * ref_equity) / ref_price
-        target_sign = 1.0 if raw_target_qty > 0.0 else -1.0
-
-        # Case 2: Reversal (split into reduceOnly close leg + open leg).
-        if abs(cur_qty) > 1e-12 and (cur_qty * target_sign < 0.0):
-            close_side: OrderSide = "SELL" if cur_qty > 0.0 else "BUY"
-            close_qty = abs(cur_qty)
-            legs.append(
-                _PlannedLeg(
-                    symbol=symbol,
-                    side=close_side,
-                    quantity=close_qty,
-                    reduce_only=True,
-                    leg_tag="close",
-                    client_order_id=make_client_order_id(
-                        decision_bar_ms=decision_bar_ms, symbol=symbol, leg="close"
-                    ),
-                    reference_price=ref_price,
-                    estimated_notional=close_qty * ref_price,
-                    reason=reason,
-                )
-            )
-            open_qty = quantize_step_size(abs(raw_target_qty), spec.step_size)
-            if open_qty <= 0.0 or open_qty < spec.min_qty - 1e-12:
-                skipped_step = True
-            elif open_qty * ref_price < spec.min_notional - 1e-9:
-                skipped_min_notional = True
-            else:
-                open_side: OrderSide = "BUY" if target_sign > 0.0 else "SELL"
-                legs.append(
-                    _PlannedLeg(
-                        symbol=symbol,
-                        side=open_side,
-                        quantity=open_qty,
-                        reduce_only=False,
-                        leg_tag="open",
-                        client_order_id=make_client_order_id(
-                            decision_bar_ms=decision_bar_ms, symbol=symbol, leg="open"
-                        ),
-                        reference_price=ref_price,
-                        estimated_notional=open_qty * ref_price,
+                    recovered_fill = self._convert_exchange_order_to_fill(
+                        decision_bar_ms=bar_ms,
+                        order=enriched,
+                        reference_price=ref_px,
                         reason=reason,
                     )
-                )
-            return legs, skipped_step, skipped_min_notional
-
-        # Case 3: Same-side open, add, or partial reduction.
-        quantized_abs_target = quantize_step_size(abs(raw_target_qty), spec.step_size)
-        if quantized_abs_target <= 0.0 or quantized_abs_target < spec.min_qty - 1e-12:
-            if abs(cur_qty) <= 1e-12:
-                skipped_step = True
-                return legs, skipped_step, skipped_min_notional
-            quantized_target_qty = 0.0
-        else:
-            quantized_target_qty = target_sign * quantized_abs_target
-
-        delta_qty = quantized_target_qty - cur_qty
-        if abs(delta_qty) <= 1e-12:
-            return legs, skipped_step, skipped_min_notional
-
-        is_reducing = abs(cur_qty) > 1e-12 and (abs(quantized_target_qty) < abs(cur_qty) - 1e-12)
-        if abs(quantized_target_qty) <= 1e-12 and is_reducing:
-            order_qty = abs(cur_qty)
-        else:
-            order_qty = quantize_step_size(abs(delta_qty), spec.step_size)
-
-        if order_qty <= 0.0 or (not is_reducing and order_qty < spec.min_qty - 1e-12):
-            skipped_step = True
-            return legs, skipped_step, skipped_min_notional
-
-        est_notional = order_qty * ref_price
-        if not is_reducing and est_notional < spec.min_notional - 1e-9:
-            skipped_min_notional = True
-            return legs, skipped_step, skipped_min_notional
-
-        order_side: OrderSide = "BUY" if delta_qty > 0.0 else "SELL"
-        leg_tag = "red" if is_reducing else "open"
-        legs.append(
-            _PlannedLeg(
-                symbol=symbol,
-                side=order_side,
-                quantity=order_qty,
-                reduce_only=is_reducing,
-                leg_tag=leg_tag,
-                client_order_id=make_client_order_id(
-                    decision_bar_ms=decision_bar_ms, symbol=symbol, leg=leg_tag
-                ),
-                reference_price=ref_price,
-                estimated_notional=est_notional,
-                reason=reason,
-            )
-        )
-        return legs, skipped_step, skipped_min_notional
+                    self._cumulative_fees += recovered_fill.fee
+                    self._cumulative_slippage_cost += recovered_fill.slippage_cost
+                    self._cumulative_realized_pnl += recovered_fill.realized_pnl
+                    if self._on_fill is not None:
+                        self._on_fill(
+                            recovered_fill,
+                            enriched.order_id,
+                            enriched.client_order_id,
+                        )
+                    recorded_cids.add(cid)
+            if done_tags:
+                completed_legs[sym] = done_tags
+        return completed_legs
 
     def _convert_exchange_order_to_fill(
         self,
@@ -825,80 +780,92 @@ class BinanceLiveBroker:
             else {}
         )
 
-        recorded_cids: set[str] = (
-            self._ledger.load_fill_client_order_ids(decision_bar_ms=bar_ms)
-            if (self._ledger is not None and recovering_in_progress)
-            else set()
-        )
-
-        # 3. Plan quantized legs per contract.
-        planned_legs: list[_PlannedLeg] = []
-        skipped_min_notional: list[str] = []
-        skipped_step_size: list[str] = []
-
+        # 3. Resolve reference prices and reconcile any pre-crash legs on recovery.
+        ref_prices: dict[str, float] = {}
         for sym in all_symbols:
             if sym not in self._specs:
                 raise ExecutionError(f"Unknown contract {sym!r} in BinanceLiveBroker specs")
-            spec = self._specs[sym]
             cur_pos = self._positions.get(sym)
-            cur_qty = cur_pos.quantity if cur_pos is not None else 0.0
-            target_exp = normalized_targets.get(sym, 0.0)
-            is_forced = sym in force_set
-
             prem = live_premium.get(sym)
             bbo = live_bbo.get(sym)
             if prem is not None and prem.mark_price > 0.0:
-                ref_price = prem.mark_price
+                ref_prices[sym] = prem.mark_price
             elif bbo is not None:
-                ref_price = 0.5 * (bbo.bid_price + bbo.ask_price)
+                ref_prices[sym] = 0.5 * (bbo.bid_price + bbo.ask_price)
             elif cur_pos is not None and cur_pos.mark_price > 0.0:
-                ref_price = cur_pos.mark_price
+                ref_prices[sym] = cur_pos.mark_price
             else:
                 raise ExecutionError(
                     f"Missing live mark/BBO price for {sym} at Decision Bar {bar_ms}"
                 )
 
-            # During mid-rebalance crash recovery, check whether this contract's opening/reduction
-            # leg for `bar_ms` was already FILLED before the crash (either recorded in SQLite or
-            # authoritative on Binance via deterministic `origClientOrderId`).
-            if recovering_in_progress and not is_forced and abs(target_exp) > 1e-12:
-                open_cid = make_client_order_id(decision_bar_ms=bar_ms, symbol=sym, leg="open")
-                already_done = open_cid in recorded_cids
-                if not already_done:
-                    existing_order = self._gateway.query_order(symbol=sym, client_order_id=open_cid)
-                    if existing_order is not None and existing_order.status == "FILLED":
-                        already_done = True
-                        if self._on_fill is not None:
-                            recovered_fill = self._convert_exchange_order_to_fill(
-                                decision_bar_ms=bar_ms,
-                                order=existing_order,
-                                reference_price=ref_price,
-                                reason=reason,
-                            )
-                            self._on_fill(
-                                recovered_fill,
-                                existing_order.order_id,
-                                existing_order.client_order_id,
-                            )
-                if already_done:
-                    continue
-
-            sym_legs, s_step, s_min_not = self._plan_legs_for_symbol(
+        completed_legs_by_sym: dict[str, set[str]] = (
+            self.reconcile_in_progress_orders(
                 decision_bar_ms=bar_ms,
+                symbols=all_symbols,
+                ref_prices=ref_prices,
+                reason=reason,
+            )
+            if recovering_in_progress
+            else {}
+        )
+
+        # 4. Plan quantized legs per contract using the shared Broker leg planner.
+        planned_legs: list[_PlannedLeg] = []
+        skipped_min_notional: list[str] = []
+        skipped_step_size: list[str] = []
+
+        for sym in all_symbols:
+            spec = self._specs[sym]
+            cur_pos = self._positions.get(sym)
+            cur_qty = cur_pos.quantity if cur_pos is not None else 0.0
+            target_exp = normalized_targets.get(sym, 0.0)
+            is_forced = sym in force_set
+            ref_price = ref_prices[sym]
+
+            done_tags = completed_legs_by_sym.get(sym, set())
+            if recovering_in_progress and done_tags:
+                effective_target = 0.0 if is_forced else target_exp
+                # Flatten already completed or same-side open/reduction already filled before crash.
+                if abs(effective_target) <= 1e-12 and "close" in done_tags:
+                    continue
+                if "open" in done_tags or "red" in done_tags:
+                    continue
+                # If only "close" completed mid-reversal, cur_qty is now 0 on exchange and
+                # plan_target_exposure_legs naturally emits only the remaining "open" leg!
+
+            plan = plan_target_exposure_legs(
                 symbol=sym,
-                target_exp=target_exp,
-                cur_qty=cur_qty,
-                ref_equity=ref_equity,
-                ref_price=ref_price,
+                target_exposure=target_exp,
+                current_quantity=cur_qty,
+                reference_equity=ref_equity,
+                reference_price=ref_price,
                 spec=spec,
                 is_forced_flatten=is_forced,
                 reason=reason,
             )
-            if s_step:
+            if plan.skipped_step_size:
                 skipped_step_size.append(sym)
-            if s_min_not:
+            if plan.skipped_min_notional:
                 skipped_min_notional.append(sym)
-            planned_legs.extend(sym_legs)
+            for p_leg in plan.legs:
+                if recovering_in_progress and p_leg.leg_tag in done_tags:
+                    continue
+                planned_legs.append(
+                    _PlannedLeg(
+                        symbol=p_leg.symbol,
+                        side=p_leg.side,
+                        quantity=p_leg.quantity,
+                        reduce_only=p_leg.reduce_only,
+                        leg_tag=p_leg.leg_tag,
+                        client_order_id=make_client_order_id(
+                            decision_bar_ms=bar_ms, symbol=p_leg.symbol, leg=p_leg.leg_tag
+                        ),
+                        reference_price=p_leg.reference_price,
+                        estimated_notional=p_leg.estimated_notional,
+                        reason=p_leg.reason,
+                    )
+                )
 
         # 4. Enforce Canary Mode hard notional caps BEFORE submitting opening legs.
         if self._config.mode == "canary":
@@ -1036,12 +1003,14 @@ class BinanceLiveBroker:
                             )
                         continue
 
-            order_res = self._gateway.submit_market_order(
-                symbol=leg.symbol,
-                side=leg.side,
-                quantity=leg.quantity,
-                reduce_only=leg.reduce_only,
-                client_order_id=leg.client_order_id,
+            order_res = self._enrich_order_fee_and_pnl(
+                self._gateway.submit_market_order(
+                    symbol=leg.symbol,
+                    side=leg.side,
+                    quantity=leg.quantity,
+                    reduce_only=leg.reduce_only,
+                    client_order_id=leg.client_order_id,
+                )
             )
             fill = self._convert_exchange_order_to_fill(
                 decision_bar_ms=bar_ms,
@@ -1088,6 +1057,7 @@ class BinanceLiveBroker:
             skipped_min_notional=tuple(skipped_min_notional),
             skipped_step_size=tuple(skipped_step_size),
             account_after=snap_after,
+            fill_order_ids=tuple(self._last_fill_order_ids),
         )
 
     def reconcile(self) -> ReconciliationReport:

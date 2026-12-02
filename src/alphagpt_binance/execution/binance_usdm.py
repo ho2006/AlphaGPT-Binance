@@ -183,6 +183,24 @@ class ExchangeOrderResult:
     update_time_ms: int
     commission: float = 0.0
     realized_pnl: float = 0.0
+    has_fee_and_pnl: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ExchangeUserTrade:
+    """Authoritative Binance USD-M account trade fill record from `/fapi/v1/userTrades`."""
+
+    trade_id: str
+    order_id: str
+    symbol: str
+    side: OrderSide
+    price: float
+    qty: float
+    quote_qty: float
+    commission: float
+    commission_asset: str
+    realized_pnl: float
+    time_ms: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -371,25 +389,6 @@ class BinanceUsdmGateway:
             return raw
         return str(raw).strip().lower() == "true"
 
-    def set_margin_type(
-        self,
-        symbol: str,
-        margin_type: Literal["CROSSED", "ISOLATED"] = "CROSSED",
-    ) -> None:
-        """Configure contract margin type (`POST /fapi/v1/marginType`); ignores no-op -4046."""
-        try:
-            self._request_json(
-                "POST",
-                "/fapi/v1/marginType",
-                params={"symbol": symbol.strip().upper(), "marginType": margin_type},
-                signed=True,
-                retryable=True,
-            )
-        except BinanceApiError as exc:
-            if exc.error_code == -4046:
-                return
-            raise
-
     def set_leverage(self, symbol: str, leverage: int) -> int:
         """Configure per-contract leverage cap (`POST /fapi/v1/leverage`)."""
         if leverage < 1 or leverage > 125:
@@ -558,6 +557,7 @@ class BinanceUsdmGateway:
             cum_quote = executed_qty * avg_price
         raw_ro = payload.get("reduceOnly", fallback_reduce_only)
         reduce_only = raw_ro if isinstance(raw_ro, bool) else str(raw_ro).lower() == "true"
+        has_fee_and_pnl = ("commission" in payload) and ("realizedPnl" in payload)
         return ExchangeOrderResult(
             symbol=str(payload.get("symbol", fallback_symbol)).upper(),
             order_id=str(payload.get("orderId", "")),
@@ -572,7 +572,49 @@ class BinanceUsdmGateway:
             update_time_ms=int(payload.get("updateTime", self._clock.now_ms())),
             commission=float(payload.get("commission", 0.0)),
             realized_pnl=float(payload.get("realizedPnl", 0.0)),
+            has_fee_and_pnl=has_fee_and_pnl,
         )
+
+    def get_order_trades(
+        self,
+        *,
+        symbol: str,
+        order_id: str,
+    ) -> tuple[ExchangeUserTrade, ...]:
+        """Fetch authoritative per-trade commission & realizedPnl via `GET /fapi/v1/userTrades`."""
+        clean_sym = symbol.strip().upper()
+        payload = self._request_json(
+            "GET",
+            "/fapi/v1/userTrades",
+            params={"symbol": clean_sym, "orderId": str(order_id)},
+            signed=True,
+            retryable=True,
+        )
+        if not isinstance(payload, list):
+            raise ExecutionError("Malformed /fapi/v1/userTrades response")
+        trades: list[ExchangeUserTrade] = []
+        for item in payload:
+            if not isinstance(item, Mapping):
+                continue
+            raw_side = str(item.get("side", "BUY")).upper()
+            side: OrderSide = "BUY" if raw_side == "BUY" else "SELL"
+            trades.append(
+                ExchangeUserTrade(
+                    trade_id=str(item.get("id", "")),
+                    order_id=str(item.get("orderId", order_id)),
+                    symbol=str(item.get("symbol", clean_sym)).upper(),
+                    side=side,
+                    price=float(item.get("price", 0.0)),
+                    qty=float(item.get("qty", 0.0)),
+                    quote_qty=float(item.get("quoteQty", 0.0)),
+                    commission=float(item.get("commission", 0.0)),
+                    commission_asset=str(item.get("commissionAsset", "USDT")).upper(),
+                    realized_pnl=float(item.get("realizedPnl", 0.0)),
+                    time_ms=int(item.get("time", 0)),
+                )
+            )
+        trades.sort(key=lambda t: (t.time_ms, t.trade_id))
+        return tuple(trades)
 
     def query_order(
         self,

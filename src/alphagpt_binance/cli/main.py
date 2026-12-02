@@ -71,6 +71,7 @@ from alphagpt_binance.research import (
     run_research,
 )
 from alphagpt_binance.runtime import (
+    DEFAULT_WS_BASE_URL,
     Clock,
     HttpTransport,
     HttpTransportError,
@@ -79,6 +80,8 @@ from alphagpt_binance.runtime import (
     MarketStreamError,
     SystemClock,
     UserDataStream,
+    WebSocketMarketStream,
+    WebSocketUserDataStream,
     ensure_utc,
 )
 
@@ -871,6 +874,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="Base URL for Binance USD-M public REST endpoints (fallback: ALPHAGPT_REST_BASE_URL).",
     )
     trade_parser.add_argument(
+        "--stream-mode",
+        choices=("rest", "ws"),
+        default=None,
+        help=(
+            "Public market stream transport mode: rest or ws "
+            "(default: ALPHAGPT_STREAM_MODE or rest)."
+        ),
+    )
+    trade_parser.add_argument(
+        "--ws-base-url",
+        default=None,
+        help=(
+            "Base URL for Binance USD-M WebSocket streams when --stream-mode=ws "
+            f"(default: ALPHAGPT_WS_BASE_URL or {DEFAULT_WS_BASE_URL})."
+        ),
+    )
+    trade_parser.add_argument(
+        "--no-dynamic-universe",
+        action="store_true",
+        help="Disable causal dynamic Universe rank/age filtering during online trading.",
+    )
+    _add_universe_config_args(
+        trade_parser,
+        frequency_flag="--universe-frequency",
+        frequency_dest="universe_frequency",
+    )
+    trade_parser.add_argument(
         "--warmup-bars",
         type=int,
         default=None,
@@ -1574,6 +1604,29 @@ def _handle_trade(
             if args.rest_base_url is not None
             else (_env_str(env, "ALPHAGPT_REST_BASE_URL") or DEFAULT_REST_BASE_URL)
         )
+        stream_mode_raw = (
+            str(args.stream_mode)
+            if args.stream_mode is not None
+            else (_env_str(env, "ALPHAGPT_STREAM_MODE") or "rest")
+        )
+        stream_mode = stream_mode_raw.strip().lower()
+        if stream_mode not in {"rest", "ws"}:
+            raise ValueError(f"Invalid --stream-mode {stream_mode!r}; expected 'rest' or 'ws'")
+        ws_base_url = (
+            str(args.ws_base_url)
+            if args.ws_base_url is not None
+            else (_env_str(env, "ALPHAGPT_WS_BASE_URL") or DEFAULT_WS_BASE_URL)
+        )
+        universe_cfg = _universe_config_from_args(args, frequency_attr="universe_frequency")
+        use_dynamic_universe: bool | None = (
+            False if bool(args.no_dynamic_universe) else (None if symbols is not None else True)
+        )
+        resolved_market_stream: MarketStream | None = context.market_stream
+        if resolved_market_stream is None and stream_mode == "ws":
+            resolved_market_stream = WebSocketMarketStream(base_url=ws_base_url)
+        resolved_user_stream: UserDataStream | None = context.user_stream
+        if resolved_user_stream is None and stream_mode == "ws" and mode != "dry-run":
+            resolved_user_stream = WebSocketUserDataStream(base_url=ws_base_url)
         warmup_bars = (
             int(args.warmup_bars)
             if args.warmup_bars is not None
@@ -1646,13 +1699,15 @@ def _handle_trade(
                 webhook=webhook_cfg,
                 acknowledge_kill_switch_note=ack_note,
                 rebaseline_peak_equity=bool(args.rebaseline_peak_equity),
+                use_dynamic_universe=use_dynamic_universe,
+                universe_config=universe_cfg,
             )
             dry_result = run_dry_run(
                 portfolio_cfg,
                 dry_cfg,
                 http=context.http,
                 clock=context.clock,
-                market_stream=context.market_stream,
+                market_stream=resolved_market_stream,
                 log_stream=err if log_json else None,
                 install_signal_handlers=True,
             )
@@ -1704,6 +1759,8 @@ def _handle_trade(
             webhook=webhook_cfg,
             acknowledge_kill_switch_note=ack_note,
             rebaseline_peak_equity=bool(args.rebaseline_peak_equity),
+            use_dynamic_universe=use_dynamic_universe,
+            universe_config=universe_cfg,
         )
         live_result = run_live_trading(
             portfolio_cfg,
@@ -1711,8 +1768,8 @@ def _handle_trade(
             http=context.http,
             clock=context.clock,
             environ=env,
-            market_stream=context.market_stream,
-            user_stream=context.user_stream,
+            market_stream=resolved_market_stream,
+            user_stream=resolved_user_stream,
             log_stream=err if log_json else None,
             install_signal_handlers=True,
         )

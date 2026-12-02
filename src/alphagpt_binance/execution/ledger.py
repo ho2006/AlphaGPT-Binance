@@ -7,7 +7,6 @@ import math
 import sqlite3
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Literal, cast
@@ -23,15 +22,37 @@ from alphagpt_binance.execution.broker import (
 )
 from alphagpt_binance.portfolio.config import FactorPortfolioConfig
 from alphagpt_binance.portfolio.construction import BarAttribution
+from alphagpt_binance.runtime.clock import format_utc_ms
 
 LEDGER_SCHEMA_VERSION: int = 1
 RuntimeMode = Literal["dry-run", "canary", "live"]
 
 
-def _format_utc_ms(epoch_ms: int) -> str:
-    if epoch_ms <= 0:
-        return "none"
-    return datetime.fromtimestamp(epoch_ms / 1000.0, tz=UTC).isoformat().replace("+00:00", "Z")
+@dataclass(frozen=True, slots=True)
+class DecisionBarCommit:
+    """Bundled atomic state transition payload committed for one closed Decision Bar."""
+
+    decision_bar_ms: int
+    account: AccountSnapshot
+    positions: Mapping[str, PositionSnapshot]
+    fills: Sequence[FillRecord]
+    funding_events: Sequence[FundingEvent]
+    attribution: BarAttribution | None
+    rebalanced: bool
+    bar_fees: float
+    bar_slippage_cost: float
+    bar_funding_pnl: float
+    bar_turnover: float
+    vol_scale: float
+    drawdown_scale: float
+    liquidation_clearance: float
+    prev_equity: float
+    lagged_returns: Sequence[float]
+    engine_state: Mapping[str, Any]
+    now_ms: int
+    fill_order_ids: Sequence[tuple[str | None, str | None]] | None = None
+    kill_switch_triggered: bool | None = None
+    kill_switch_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,7 +277,7 @@ class RuntimeStatusSnapshot:
             "recent_fills": [
                 {
                     "decision_bar_ms": f.decision_bar_ms,
-                    "decision_bar_utc": _format_utc_ms(f.decision_bar_ms),
+                    "decision_bar_utc": format_utc_ms(f.decision_bar_ms),
                     "symbol": f.symbol,
                     "side": f.side,
                     "quantity": f.quantity,
@@ -342,7 +363,7 @@ class RuntimeStatusSnapshot:
         else:
             for fill in self.recent_fills:
                 lines.append(
-                    f"  {_format_utc_ms(fill.decision_bar_ms)} {fill.symbol:<10} "
+                    f"  {format_utc_ms(fill.decision_bar_ms)} {fill.symbol:<10} "
                     f"{fill.side:<4} qty={fill.quantity:.6f} px={fill.execution_price:.4f} "
                     f"notional={fill.notional:,.2f} fee={fill.fee:.4f} reason={fill.reason}"
                 )
@@ -734,6 +755,137 @@ class SQLiteAuditLedger:
             ).fetchall()
         return {str(r["client_order_id"]) for r in rows if r["client_order_id"]}
 
+    def _insert_fill_if_new(
+        self,
+        fill: FillRecord,
+        *,
+        exchange_order_id: str | None,
+        client_order_id: str | None,
+        now_ms: int,
+    ) -> bool:
+        if client_order_id:
+            existing = self._conn.execute(
+                "SELECT 1 FROM fills WHERE client_order_id = ? LIMIT 1",
+                (client_order_id,),
+            ).fetchone()
+            if existing is not None:
+                return False
+        self._conn.execute(
+            """
+            INSERT INTO fills (
+                decision_bar_ms, symbol, side, quantity, signed_quantity,
+                reference_price, execution_price, notional, fee, slippage_cost,
+                realized_pnl, reduce_only, reason, exchange_order_id, client_order_id,
+                recorded_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(fill.decision_bar_ms),
+                fill.symbol,
+                fill.side,
+                float(fill.quantity),
+                float(fill.signed_quantity),
+                float(fill.reference_price),
+                float(fill.execution_price),
+                float(fill.notional),
+                float(fill.fee),
+                float(fill.slippage_cost),
+                float(fill.realized_pnl),
+                1 if fill.reduce_only else 0,
+                fill.reason,
+                exchange_order_id,
+                client_order_id,
+                int(now_ms),
+            ),
+        )
+        return True
+
+    def _insert_fills_batch(
+        self,
+        fills: Sequence[FillRecord],
+        *,
+        fill_order_ids: Sequence[tuple[str | None, str | None]] | None,
+        now_ms: int,
+    ) -> None:
+        for idx, fill in enumerate(fills):
+            ex_id: str | None = None
+            cl_id: str | None = None
+            if fill_order_ids is not None and idx < len(fill_order_ids):
+                ex_id, cl_id = fill_order_ids[idx]
+            self._insert_fill_if_new(
+                fill,
+                exchange_order_id=ex_id,
+                client_order_id=cl_id,
+                now_ms=now_ms,
+            )
+
+    def _replace_positions(
+        self,
+        positions: Mapping[str, PositionSnapshot],
+        *,
+        now_ms: int,
+    ) -> None:
+        self._conn.execute("DELETE FROM positions")
+        for sym in sorted(positions):
+            pos = positions[sym]
+            if abs(pos.quantity) <= 1e-12:
+                continue
+            self._conn.execute(
+                """
+                INSERT INTO positions (
+                    symbol, quantity, entry_price, mark_price,
+                    notional, unrealized_pnl, maintenance_margin, updated_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    pos.symbol,
+                    float(pos.quantity),
+                    float(pos.entry_price),
+                    float(pos.mark_price),
+                    float(pos.notional),
+                    float(pos.unrealized_pnl),
+                    float(pos.maintenance_margin),
+                    int(now_ms),
+                ),
+            )
+
+    def sum_uncommitted_fill_totals(self, decision_bar_ms: int) -> tuple[float, float, float]:
+        """Return `(fees, slippage_cost, realized_pnl)` summed over fills persisted for one bar."""
+        row = self._conn.execute(
+            """
+            SELECT
+                COALESCE(SUM(fee), 0.0) AS total_fees,
+                COALESCE(SUM(slippage_cost), 0.0) AS total_slippage,
+                COALESCE(SUM(realized_pnl), 0.0) AS total_realized
+            FROM fills
+            WHERE decision_bar_ms = ?
+            """,
+            (int(decision_bar_ms),),
+        ).fetchone()
+        if row is None:
+            return 0.0, 0.0, 0.0
+        return (
+            float(row["total_fees"]),
+            float(row["total_slippage"]),
+            float(row["total_realized"]),
+        )
+
+    def mark_rebalance_superseded(self, *, decision_bar_ms: int, now_ms: int) -> None:
+        """Mark an older in-progress rebalance journal row resolved after next-bar recovery."""
+        if self._read_only:
+            raise ExecutionError(
+                f"Cannot update rebalance journal on read-only ledger {self._path}"
+            )
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE rebalance_journal
+                SET status = 'recovered_superseded', completed_at_ms = ?
+                WHERE decision_bar_ms = ? AND status = 'in_progress'
+                """,
+                (int(now_ms), int(decision_bar_ms)),
+            )
+
     def record_fill_if_new(
         self,
         fill: FillRecord,
@@ -746,42 +898,12 @@ class SQLiteAuditLedger:
         if self._read_only:
             raise ExecutionError(f"Cannot record fill on read-only ledger {self._path}")
         with self._conn:
-            if client_order_id:
-                existing = self._conn.execute(
-                    "SELECT 1 FROM fills WHERE client_order_id = ? LIMIT 1",
-                    (client_order_id,),
-                ).fetchone()
-                if existing is not None:
-                    return False
-            self._conn.execute(
-                """
-                INSERT INTO fills (
-                    decision_bar_ms, symbol, side, quantity, signed_quantity,
-                    reference_price, execution_price, notional, fee, slippage_cost,
-                    realized_pnl, reduce_only, reason, exchange_order_id, client_order_id,
-                    recorded_at_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    int(fill.decision_bar_ms),
-                    fill.symbol,
-                    fill.side,
-                    float(fill.quantity),
-                    float(fill.signed_quantity),
-                    float(fill.reference_price),
-                    float(fill.execution_price),
-                    float(fill.notional),
-                    float(fill.fee),
-                    float(fill.slippage_cost),
-                    float(fill.realized_pnl),
-                    1 if fill.reduce_only else 0,
-                    fill.reason,
-                    exchange_order_id,
-                    client_order_id,
-                    int(now_ms),
-                ),
+            return self._insert_fill_if_new(
+                fill,
+                exchange_order_id=exchange_order_id,
+                client_order_id=client_order_id,
+                now_ms=now_ms,
             )
-        return True
 
     def load_in_progress_rebalance(self) -> RebalanceJournalEntry | None:
         """Return the active in-progress rebalance journal entry if a prior run crashed."""
@@ -1089,100 +1211,19 @@ class SQLiteAuditLedger:
                     int(now_ms),
                 ),
             )
-            self._conn.execute("DELETE FROM positions")
-            for sym in sorted(positions):
-                pos = positions[sym]
-                if abs(pos.quantity) <= 1e-12:
-                    continue
-                self._conn.execute(
-                    """
-                    INSERT INTO positions (
-                        symbol, quantity, entry_price, mark_price,
-                        notional, unrealized_pnl, maintenance_margin, updated_at_ms
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        pos.symbol,
-                        float(pos.quantity),
-                        float(pos.entry_price),
-                        float(pos.mark_price),
-                        float(pos.notional),
-                        float(pos.unrealized_pnl),
-                        float(pos.maintenance_margin),
-                        int(now_ms),
-                    ),
-                )
-            for idx, fill in enumerate(fills):
-                ex_id: str | None = None
-                cl_id: str | None = None
-                if fill_order_ids is not None and idx < len(fill_order_ids):
-                    ex_id, cl_id = fill_order_ids[idx]
-                if cl_id:
-                    existing_fill = self._conn.execute(
-                        "SELECT 1 FROM fills WHERE client_order_id = ? LIMIT 1",
-                        (cl_id,),
-                    ).fetchone()
-                    if existing_fill is not None:
-                        continue
-                self._conn.execute(
-                    """
-                    INSERT INTO fills (
-                        decision_bar_ms, symbol, side, quantity, signed_quantity,
-                        reference_price, execution_price, notional, fee, slippage_cost,
-                        realized_pnl, reduce_only, reason, exchange_order_id, client_order_id,
-                        recorded_at_ms
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        int(fill.decision_bar_ms),
-                        fill.symbol,
-                        fill.side,
-                        float(fill.quantity),
-                        float(fill.signed_quantity),
-                        float(fill.reference_price),
-                        float(fill.execution_price),
-                        float(fill.notional),
-                        float(fill.fee),
-                        float(fill.slippage_cost),
-                        float(fill.realized_pnl),
-                        1 if fill.reduce_only else 0,
-                        fill.reason,
-                        ex_id,
-                        cl_id,
-                        int(now_ms),
-                    ),
-                )
+            self._replace_positions(positions, now_ms=now_ms)
+            self._insert_fills_batch(fills, fill_order_ids=fill_order_ids, now_ms=now_ms)
 
-    def commit_decision_bar(
-        self,
-        *,
-        decision_bar_ms: int,
-        account: AccountSnapshot,
-        positions: Mapping[str, PositionSnapshot],
-        fills: Sequence[FillRecord],
-        funding_events: Sequence[FundingEvent],
-        attribution: BarAttribution | None,
-        rebalanced: bool,
-        bar_fees: float,
-        bar_slippage_cost: float,
-        bar_funding_pnl: float,
-        bar_turnover: float,
-        vol_scale: float,
-        drawdown_scale: float,
-        liquidation_clearance: float,
-        prev_equity: float,
-        lagged_returns: Sequence[float],
-        engine_state: Mapping[str, Any],
-        now_ms: int,
-        fill_order_ids: Sequence[tuple[str | None, str | None]] | None = None,
-        kill_switch_triggered: bool | None = None,
-        kill_switch_reason: str | None = None,
-    ) -> None:
+    def commit_decision_bar(self, commit: DecisionBarCommit) -> None:
         """Atomically persist all state transitions for one closed Decision Bar."""
-        bar_ms = int(decision_bar_ms)
-        ks_from_engine = bool(engine_state.get("kill_switch_triggered", False))
+        bar_ms = int(commit.decision_bar_ms)
+        account = commit.account
+        now_ms = int(commit.now_ms)
+        ks_from_engine = bool(commit.engine_state.get("kill_switch_triggered", False))
         effective_ks = (
-            bool(kill_switch_triggered) if kill_switch_triggered is not None else ks_from_engine
+            bool(commit.kill_switch_triggered)
+            if commit.kill_switch_triggered is not None
+            else ks_from_engine
         )
         safe_margin_ratio = account.margin_ratio if math.isfinite(account.margin_ratio) else 1e9
 
@@ -1211,8 +1252,8 @@ class SQLiteAuditLedger:
             next_ks_reason: str | None
             next_ks_at: int | None
             if next_ks_active and not prev_ks_active:
-                next_ks_reason = kill_switch_reason or "drawdown_kill_threshold"
-                next_ks_at = int(now_ms)
+                next_ks_reason = commit.kill_switch_reason or "drawdown_kill_threshold"
+                next_ks_at = now_ms
             else:
                 next_ks_reason = prev_ks_reason
                 next_ks_at = prev_ks_at
@@ -1245,92 +1286,32 @@ class SQLiteAuditLedger:
                 (
                     float(account.wallet_balance),
                     float(account.peak_equity),
-                    float(prev_equity),
+                    float(commit.prev_equity),
                     bar_ms,
                     1 if account.liquidated else 0,
                     int(account.liquidation_count),
-                    float(liquidation_clearance),
+                    float(commit.liquidation_clearance),
                     float(account.cumulative_fees),
                     float(account.cumulative_slippage_cost),
                     float(account.cumulative_funding_pnl),
                     float(account.cumulative_realized_pnl),
-                    float(vol_scale),
-                    float(drawdown_scale),
+                    float(commit.vol_scale),
+                    float(commit.drawdown_scale),
                     1 if next_ks_active else 0,
                     next_ks_reason,
                     next_ks_at,
-                    json.dumps(dict(engine_state)),
-                    json.dumps([float(r) for r in lagged_returns]),
-                    int(now_ms),
+                    json.dumps(dict(commit.engine_state)),
+                    json.dumps([float(r) for r in commit.lagged_returns]),
+                    now_ms,
                 ),
             )
 
-            self._conn.execute("DELETE FROM positions")
-            for sym in sorted(positions):
-                pos = positions[sym]
-                if abs(pos.quantity) <= 1e-12:
-                    continue
-                self._conn.execute(
-                    """
-                    INSERT INTO positions (
-                        symbol, quantity, entry_price, mark_price,
-                        notional, unrealized_pnl, maintenance_margin, updated_at_ms
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        pos.symbol,
-                        float(pos.quantity),
-                        float(pos.entry_price),
-                        float(pos.mark_price),
-                        float(pos.notional),
-                        float(pos.unrealized_pnl),
-                        float(pos.maintenance_margin),
-                        int(now_ms),
-                    ),
-                )
+            self._replace_positions(commit.positions, now_ms=now_ms)
+            self._insert_fills_batch(
+                commit.fills, fill_order_ids=commit.fill_order_ids, now_ms=now_ms
+            )
 
-            for idx, fill in enumerate(fills):
-                ex_id: str | None = None
-                cl_id: str | None = None
-                if fill_order_ids is not None and idx < len(fill_order_ids):
-                    ex_id, cl_id = fill_order_ids[idx]
-                if cl_id:
-                    existing_fill = self._conn.execute(
-                        "SELECT 1 FROM fills WHERE client_order_id = ? LIMIT 1",
-                        (cl_id,),
-                    ).fetchone()
-                    if existing_fill is not None:
-                        continue
-                self._conn.execute(
-                    """
-                    INSERT INTO fills (
-                        decision_bar_ms, symbol, side, quantity, signed_quantity,
-                        reference_price, execution_price, notional, fee, slippage_cost,
-                        realized_pnl, reduce_only, reason, exchange_order_id, client_order_id,
-                        recorded_at_ms
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        int(fill.decision_bar_ms),
-                        fill.symbol,
-                        fill.side,
-                        float(fill.quantity),
-                        float(fill.signed_quantity),
-                        float(fill.reference_price),
-                        float(fill.execution_price),
-                        float(fill.notional),
-                        float(fill.fee),
-                        float(fill.slippage_cost),
-                        float(fill.realized_pnl),
-                        1 if fill.reduce_only else 0,
-                        fill.reason,
-                        ex_id,
-                        cl_id,
-                        int(now_ms),
-                    ),
-                )
-
-            for ev in funding_events:
+            for ev in commit.funding_events:
                 self._conn.execute(
                     """
                     INSERT OR IGNORE INTO funding_events (
@@ -1349,7 +1330,7 @@ class SQLiteAuditLedger:
                         float(ev.funding_rate),
                         int(ev.funding_interval_hours),
                         float(ev.cash_flow),
-                        int(now_ms),
+                        now_ms,
                     ),
                 )
 
@@ -1383,8 +1364,8 @@ class SQLiteAuditLedger:
                     float(account.net_exposure),
                     float(account.peak_equity),
                     float(account.drawdown),
-                    float(vol_scale),
-                    float(drawdown_scale),
+                    float(commit.vol_scale),
+                    float(commit.drawdown_scale),
                     1 if next_ks_active else 0,
                     1 if account.liquidated else 0,
                     int(account.liquidation_count),
@@ -1392,16 +1373,17 @@ class SQLiteAuditLedger:
                     float(account.cumulative_slippage_cost),
                     float(account.cumulative_funding_pnl),
                     float(account.cumulative_realized_pnl),
-                    1 if rebalanced else 0,
-                    len(fills),
-                    float(bar_fees),
-                    float(bar_slippage_cost),
-                    float(bar_funding_pnl),
-                    float(bar_turnover),
-                    int(now_ms),
+                    1 if commit.rebalanced else 0,
+                    len(commit.fills),
+                    float(commit.bar_fees),
+                    float(commit.bar_slippage_cost),
+                    float(commit.bar_funding_pnl),
+                    float(commit.bar_turnover),
+                    now_ms,
                 ),
             )
 
+            attribution = commit.attribution
             if attribution is not None:
                 self._conn.execute(
                     "DELETE FROM attribution_snapshots WHERE decision_bar_ms = ?",
@@ -1438,7 +1420,7 @@ class SQLiteAuditLedger:
                 SET status = 'completed', completed_at_ms = ?
                 WHERE decision_bar_ms = ?
                 """,
-                (int(now_ms), bar_ms),
+                (now_ms, bar_ms),
             )
 
     def build_status_snapshot(self, *, recent_fills_limit: int = 10) -> RuntimeStatusSnapshot:
@@ -1518,7 +1500,7 @@ class SQLiteAuditLedger:
             mode=state.mode,
             portfolio_name=state.portfolio_name,
             last_decision_bar_ms=state.last_decision_bar_ms,
-            last_decision_bar_utc=_format_utc_ms(state.last_decision_bar_ms),
+            last_decision_bar_utc=format_utc_ms(state.last_decision_bar_ms),
             in_progress_decision_bar_ms=state.in_progress_decision_bar_ms,
             initial_equity=state.initial_equity,
             wallet_balance=state.wallet_balance,

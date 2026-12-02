@@ -12,6 +12,9 @@ from alphagpt_binance.data.models import ContractSpec, MarginBracket
 
 OrderSide = Literal["BUY", "SELL"]
 FillReason = Literal["rebalance", "force_flatten", "kill_switch", "liquidation"]
+OrderLegTag = Literal["close", "open", "red"]
+
+_PLAN_QTY_EPS: float = 1e-12
 
 
 class ExecutionError(RuntimeError):
@@ -206,6 +209,180 @@ class RebalanceResult:
     skipped_min_notional: tuple[str, ...]
     skipped_step_size: tuple[str, ...]
     account_after: AccountSnapshot
+    fill_order_ids: tuple[tuple[str | None, str | None], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PlannedOrderLeg:
+    """One exchange-filter-quantized order leg produced from a target exposure delta."""
+
+    symbol: str
+    side: OrderSide
+    quantity: float
+    signed_quantity: float
+    reduce_only: bool
+    leg_tag: OrderLegTag
+    reference_price: float
+    estimated_notional: float
+    reason: FillReason
+
+
+@dataclass(frozen=True, slots=True)
+class SymbolLegPlan:
+    """Quantized order leg plan and filter skip flags for one contract on a Decision Bar."""
+
+    legs: tuple[PlannedOrderLeg, ...]
+    skipped_step_size: bool = False
+    skipped_min_notional: bool = False
+
+
+def plan_target_exposure_legs(
+    *,
+    symbol: str,
+    target_exposure: float,
+    current_quantity: float,
+    reference_equity: float,
+    reference_price: float,
+    spec: ContractSpec,
+    is_forced_flatten: bool = False,
+    reason: FillReason = "rebalance",
+) -> SymbolLegPlan:
+    """Plan quantized flatten, two-leg reversal, or same-side delta legs across all Brokers."""
+    if not math.isfinite(target_exposure):
+        raise ExecutionError(f"Non-finite target exposure for {symbol}: {target_exposure!r}")
+    if not math.isfinite(reference_equity) or reference_equity <= 0.0:
+        raise ExecutionError(
+            f"reference_equity must be finite and > 0 for {symbol}, got {reference_equity!r}"
+        )
+    if not math.isfinite(reference_price) or reference_price <= 0.0:
+        raise ExecutionError(
+            f"reference_price must be finite and > 0 for {symbol}, got {reference_price!r}"
+        )
+
+    clean_sym = symbol.strip().upper()
+    effective_target = 0.0 if is_forced_flatten else float(target_exposure)
+    cur_qty = float(current_quantity)
+    sym_reason: FillReason = (
+        "force_flatten" if (is_forced_flatten and reason == "rebalance") else reason
+    )
+
+    # Case 1: Full close / flatten (exempt from minNotional via reduceOnly).
+    if abs(effective_target) <= _PLAN_QTY_EPS:
+        if abs(cur_qty) <= _PLAN_QTY_EPS:
+            return SymbolLegPlan(legs=())
+        close_signed = -cur_qty
+        close_qty = abs(cur_qty)
+        close_side: OrderSide = "BUY" if close_signed > 0.0 else "SELL"
+        return SymbolLegPlan(
+            legs=(
+                PlannedOrderLeg(
+                    symbol=clean_sym,
+                    side=close_side,
+                    quantity=close_qty,
+                    signed_quantity=close_signed,
+                    reduce_only=True,
+                    leg_tag="close",
+                    reference_price=reference_price,
+                    estimated_notional=close_qty * reference_price,
+                    reason=sym_reason,
+                ),
+            )
+        )
+
+    raw_target_qty = (effective_target * reference_equity) / reference_price
+    target_sign = 1.0 if raw_target_qty > 0.0 else -1.0
+
+    # Case 2: Reversal (opposite signs) -> bilateral reduceOnly close + opposite-side open.
+    if abs(cur_qty) > _PLAN_QTY_EPS and (cur_qty * target_sign < 0.0):
+        close_signed = -cur_qty
+        close_qty = abs(cur_qty)
+        close_side = "BUY" if close_signed > 0.0 else "SELL"
+        legs: list[PlannedOrderLeg] = [
+            PlannedOrderLeg(
+                symbol=clean_sym,
+                side=close_side,
+                quantity=close_qty,
+                signed_quantity=close_signed,
+                reduce_only=True,
+                leg_tag="close",
+                reference_price=reference_price,
+                estimated_notional=close_qty * reference_price,
+                reason=sym_reason,
+            )
+        ]
+        skipped_step = False
+        skipped_min_notional = False
+        open_qty = quantize_step_size(abs(raw_target_qty), spec.step_size)
+        if open_qty <= 0.0 or open_qty < spec.min_qty - _PLAN_QTY_EPS:
+            skipped_step = True
+        elif open_qty * reference_price < spec.min_notional - 1e-9:
+            skipped_min_notional = True
+        else:
+            open_signed = target_sign * open_qty
+            open_side: OrderSide = "BUY" if open_signed > 0.0 else "SELL"
+            legs.append(
+                PlannedOrderLeg(
+                    symbol=clean_sym,
+                    side=open_side,
+                    quantity=open_qty,
+                    signed_quantity=open_signed,
+                    reduce_only=False,
+                    leg_tag="open",
+                    reference_price=reference_price,
+                    estimated_notional=open_qty * reference_price,
+                    reason=sym_reason,
+                )
+            )
+        return SymbolLegPlan(
+            legs=tuple(legs),
+            skipped_step_size=skipped_step,
+            skipped_min_notional=skipped_min_notional,
+        )
+
+    # Case 3: Opening from flat, increasing, or partially reducing a same-side position.
+    quantized_abs_target = quantize_step_size(abs(raw_target_qty), spec.step_size)
+    if quantized_abs_target <= 0.0 or quantized_abs_target < spec.min_qty - _PLAN_QTY_EPS:
+        if abs(cur_qty) <= _PLAN_QTY_EPS:
+            return SymbolLegPlan(legs=(), skipped_step_size=True)
+        quantized_target = 0.0
+    else:
+        quantized_target = target_sign * quantized_abs_target
+
+    delta_signed = quantized_target - cur_qty
+    if abs(delta_signed) <= _PLAN_QTY_EPS:
+        return SymbolLegPlan(legs=())
+
+    is_reducing = abs(cur_qty) > _PLAN_QTY_EPS and (cur_qty * delta_signed < 0.0)
+    if is_reducing and abs(abs(delta_signed) - abs(cur_qty)) <= _PLAN_QTY_EPS:
+        order_qty = abs(cur_qty)
+    else:
+        order_qty = quantize_step_size(abs(delta_signed), spec.step_size)
+
+    if order_qty <= 0.0 or (not is_reducing and order_qty < spec.min_qty - _PLAN_QTY_EPS):
+        return SymbolLegPlan(legs=(), skipped_step_size=True)
+
+    est_notional = order_qty * reference_price
+    if not is_reducing and est_notional < spec.min_notional - 1e-9:
+        return SymbolLegPlan(legs=(), skipped_min_notional=True)
+
+    signed_order = order_qty if delta_signed > 0.0 else -order_qty
+    order_side: OrderSide = "BUY" if signed_order > 0.0 else "SELL"
+    leg_tag: OrderLegTag = "red" if is_reducing else "open"
+    return SymbolLegPlan(
+        legs=(
+            PlannedOrderLeg(
+                symbol=clean_sym,
+                side=order_side,
+                quantity=order_qty,
+                signed_quantity=signed_order,
+                reduce_only=is_reducing,
+                leg_tag=leg_tag,
+                reference_price=reference_price,
+                estimated_notional=est_notional,
+                reason=sym_reason,
+            ),
+        )
+    )
 
 
 def quantize_step_size(quantity: float, step_size: float) -> float:

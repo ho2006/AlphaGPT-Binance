@@ -21,8 +21,8 @@ from alphagpt_binance.data import (
     DataEndpoints,
     MarginBracket,
     ParquetMarketStore,
+    UniverseConfig,
     fetch_book_tickers,
-    fetch_exchange_time_ms,
     fetch_premium_index,
 )
 from alphagpt_binance.execution import (
@@ -32,6 +32,7 @@ from alphagpt_binance.execution import (
     BarMarketState,
     Broker,
     CostModelConfig,
+    DecisionBarCommit,
     DryRunBroker,
     DryRunBrokerConfig,
     DryRunConfig,
@@ -195,7 +196,7 @@ def test_parse_binance_stream_message_decodes_closed_kline_mark_and_bbo() -> Non
     assert parsed_mark.next_funding_time_ms == 8 * HOUR_MS
 
 
-def test_public_mainnet_rest_fetchers_parse_bbo_premium_and_time_without_auth_headers() -> None:
+def test_public_mainnet_rest_fetchers_parse_bbo_and_premium_without_auth_headers() -> None:
     def _handler(req: HttpRequest) -> HttpResponse:
         assert "X-MBX-APIKEY" not in req.headers
         assert "signature" not in req.params
@@ -235,8 +236,6 @@ def test_public_mainnet_rest_fetchers_parse_bbo_premium_and_time_without_auth_he
                 ],
                 url=req.url,
             )
-        if req.url.endswith("/fapi/v1/time"):
-            return _json_response({"serverTime": HOUR_MS + 30}, url=req.url)
         raise AssertionError(f"Unexpected URL: {req.url}")
 
     http = InMemoryHttpTransport(_handler)
@@ -251,9 +250,6 @@ def test_public_mainnet_rest_fetchers_parse_bbo_premium_and_time_without_auth_he
     assert set(premium.keys()) == {"BTCUSDT"}
     assert premium["BTCUSDT"].mark_price == 60_000.8
     assert premium["BTCUSDT"].last_funding_rate == 0.0001
-
-    server_time = fetch_exchange_time_ms(http, endpoints)
-    assert server_time == HOUR_MS + 30
 
 
 def _spec(
@@ -661,24 +657,26 @@ def test_sqlite_audit_ledger_wal_persistence_dedup_hooks_and_status_snapshot(
         assert mid_state.in_progress_decision_bar_ms == HOUR_MS
 
         ledger.commit_decision_bar(
-            decision_bar_ms=HOUR_MS,
-            account=snap1,
-            positions=broker.get_positions(),
-            fills=rebal1.fills,
-            funding_events=funding1,
-            attribution=dec1.attribution,
-            rebalanced=True,
-            bar_fees=sum(f.fee for f in rebal1.fills),
-            bar_slippage_cost=sum(f.slippage_cost for f in rebal1.fills),
-            bar_funding_pnl=sum(ev.cash_flow for ev in funding1),
-            bar_turnover=sum(f.notional for f in rebal1.fills) / 10_000.0,
-            vol_scale=dec1.vol_scale,
-            drawdown_scale=dec1.drawdown_scale,
-            liquidation_clearance=broker.liquidation_clearance,
-            prev_equity=snap1.equity,
-            lagged_returns=[0.001, -0.002],
-            engine_state=engine.export_state(),
-            now_ms=HOUR_MS + 50,
+            DecisionBarCommit(
+                decision_bar_ms=HOUR_MS,
+                account=snap1,
+                positions=broker.get_positions(),
+                fills=rebal1.fills,
+                funding_events=funding1,
+                attribution=dec1.attribution,
+                rebalanced=True,
+                bar_fees=sum(f.fee for f in rebal1.fills),
+                bar_slippage_cost=sum(f.slippage_cost for f in rebal1.fills),
+                bar_funding_pnl=sum(ev.cash_flow for ev in funding1),
+                bar_turnover=sum(f.notional for f in rebal1.fills) / 10_000.0,
+                vol_scale=dec1.vol_scale,
+                drawdown_scale=dec1.drawdown_scale,
+                liquidation_clearance=broker.liquidation_clearance,
+                prev_equity=snap1.equity,
+                lagged_returns=[0.001, -0.002],
+                engine_state=engine.export_state(),
+                now_ms=HOUR_MS + 50,
+            )
         )
 
         # Duplicate funding insert must be deduplicated cleanly
@@ -1389,8 +1387,8 @@ def test_cli_trade_dry_run_rest_poll_once_mode_without_market_stream(tmp_path: P
     exchange.current_bar_idx = 31
     ledger_path = tmp_path / "runtime" / "rest_once.sqlite"
     http = InMemoryHttpTransport(exchange.handle_http)
-    # Clock sits right after bar 32 closed (start_ms + 32h)
-    clock = ManualClock(datetime(2025, 1, 2, 8, 5, tzinfo=UTC))
+    # Clock sits 5 seconds after bar 32 closed (start_ms + 32h)
+    clock = ManualClock(datetime(2025, 1, 2, 8, 0, 5, tzinfo=UTC))
 
     out = io.StringIO()
     err = io.StringIO()
@@ -1419,3 +1417,254 @@ def test_cli_trade_dry_run_rest_poll_once_mode_without_market_stream(tmp_path: P
     assert payload["processed_bars"] == 1
     assert payload["reconciliation"]["in_sync"] is True
     assert payload["status"]["total_fill_count"] > 0
+
+
+def test_online_dynamic_universe_exit_and_impending_delisting_auto_flatten_held_contracts(
+    tmp_path: Path,
+) -> None:
+    """Held contracts exiting the dynamic Universe or facing delisting must auto-flatten."""
+    # Start on Sunday 2025-01-05 00:00 UTC so Monday 2025-01-06 00:00 UTC (h=24) is a weekly
+    # Universe rebalance boundary, and Monday 2025-01-13 00:00 UTC (h=192) is the second boundary.
+    start_ms = int(datetime(2025, 1, 5, 0, 0, tzinfo=UTC).timestamp() * 1000)
+    hours = 200  # covers two weekly Monday 00:00 UTC boundaries (bar 24 and bar 192)
+    symbols = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "AVAXUSDT")
+    base_px = {
+        "BTCUSDT": 100.0,
+        "ETHUSDT": 50.0,
+        "SOLUSDT": 20.0,
+        "XRPUSDT": 10.0,
+        "DOGEUSDT": 5.0,
+        "AVAXUSDT": 30.0,
+    }
+    drifts = {
+        "BTCUSDT": 0.002,
+        "ETHUSDT": 0.001,
+        "SOLUSDT": -0.001,
+        "XRPUSDT": -0.002,
+        "DOGEUSDT": 0.0015,
+        "AVAXUSDT": -0.0015,
+    }
+
+    # Build 1h klines:
+    # - Week 1 (hours 0..99): BTC, ETH, SOL, XRP are top quote_volume (rank 1..4); DOGE/AVAX 5..6.
+    # - Week 2 (hours 100..199): DOGE & AVAX surge above XRP (XRP drops to rank 5 > exit_rank=4
+    #   even after SOL delists!), so at bar 192 (Monday 00:00Z), XRP exits the Universe!
+    # - Additionally, SOL has delivery_date_ms = start_ms + 210h, so at bar 186 (24h lead)
+    #   SOL enters impending_delisting and must auto-flatten mid-period!
+    sol_delivery_ms = start_ms + 210 * HOUR_MS
+    klines: dict[str, list[dict[str, Any]]] = {}
+    for sym in symbols:
+        rows: list[dict[str, Any]] = []
+        for h in range(hours):
+            open_ms = start_ms + h * HOUR_MS
+            dec_ms = open_ms + HOUR_MS
+            px = base_px[sym] * math.exp(drifts[sym] * (h % 48))
+            if h < 100:
+                qvol_map = {
+                    "BTCUSDT": 50e6,
+                    "ETHUSDT": 40e6,
+                    "SOLUSDT": 30e6,
+                    "XRPUSDT": 20e6,
+                    "DOGEUSDT": 1e6,
+                    "AVAXUSDT": 0.8e6,
+                }
+            else:
+                qvol_map = {
+                    "BTCUSDT": 50e6,
+                    "ETHUSDT": 40e6,
+                    "SOLUSDT": 30e6,
+                    "DOGEUSDT": 25e6,
+                    "AVAXUSDT": 22e6,
+                    "XRPUSDT": 0.5e6,
+                }
+            qvol = qvol_map[sym]
+            vol = qvol / px
+            rows.append(
+                {
+                    "open_time_ms": open_ms,
+                    "close_time_ms": dec_ms - 1,
+                    "decision_bar_ms": dec_ms,
+                    "open": px,
+                    "high": px * 1.002,
+                    "low": px * 0.998,
+                    "close": px,
+                    "volume": vol,
+                    "quote_volume": qvol,
+                    "trade_count": 100,
+                    "taker_buy_volume": vol * 0.5,
+                    "taker_buy_quote_volume": qvol * 0.5,
+                }
+            )
+        klines[sym] = rows
+
+    def _handler(req: HttpRequest) -> HttpResponse:
+        if req.url.endswith("/fapi/v1/fundingInfo"):
+            return _json_response(
+                [{"symbol": s, "fundingIntervalHours": 8} for s in symbols], url=req.url
+            )
+        if req.url.endswith("/fapi/v1/exchangeInfo"):
+            return _json_response(
+                {
+                    "symbols": [
+                        {
+                            "symbol": s,
+                            "pair": s,
+                            "contractType": "PERPETUAL",
+                            "status": "TRADING",
+                            "baseAsset": s.removesuffix("USDT"),
+                            "quoteAsset": "USDT",
+                            "marginAsset": "USDT",
+                            "onboardDate": start_ms - 60 * 24 * HOUR_MS,
+                            "deliveryDate": (
+                                sol_delivery_ms if s == "SOLUSDT" else 4_133_404_800_000
+                            ),
+                            "pricePrecision": 2,
+                            "quantityPrecision": 3,
+                            "maintMarginPercent": "2.5",
+                            "requiredMarginPercent": "5.0",
+                            "filters": [
+                                {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                                {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001"},
+                                {"filterType": "MIN_NOTIONAL", "notional": "5.0"},
+                            ],
+                        }
+                        for s in symbols
+                    ]
+                },
+                url=req.url,
+            )
+        if req.url.endswith("/fapi/v1/leverageBracket"):
+            return _json_response([], url=req.url, status_code=401)
+        if (
+            req.url.endswith("/fapi/v1/klines")
+            or req.url.endswith("/fapi/v1/markPriceKlines")
+            or req.url.endswith("/fapi/v1/indexPriceKlines")
+            or req.url.endswith("/fapi/v1/premiumIndexKlines")
+        ):
+            sym = req.params.get("symbol") or req.params.get("pair") or ""
+            start_t = int(req.params.get("startTime", "0"))
+            end_t = int(req.params.get("endTime", str(10**18)))
+            is_prem = req.url.endswith("/fapi/v1/premiumIndexKlines")
+            out = []
+            for r in klines.get(sym, []):
+                if start_t <= r["open_time_ms"] <= end_t:
+                    o, h_p, l_p, c = (
+                        (0.0, 0.0, 0.0, 0.0)
+                        if is_prem
+                        else (r["open"], r["high"], r["low"], r["close"])
+                    )
+                    out.append(
+                        [
+                            r["open_time_ms"],
+                            repr(o),
+                            repr(h_p),
+                            repr(l_p),
+                            repr(c),
+                            repr(r["volume"]),
+                            r["close_time_ms"],
+                            repr(r["quote_volume"]),
+                            r["trade_count"],
+                            repr(r["taker_buy_volume"]),
+                            repr(r["taker_buy_quote_volume"]),
+                            "0",
+                        ]
+                    )
+            return _json_response(out, url=req.url)
+        if req.url.endswith("/fapi/v1/fundingRate"):
+            return _json_response([], url=req.url)
+        raise AssertionError(f"Unexpected URL: {req.url}")
+
+    # Stream bars 180..194 (warmup loads bars 0..179):
+    # - Bar 180: BTC, ETH, SOL, XRP are active in Universe -> positions opened in SOL & XRP.
+    # - Bar 186 (24h before sol_delivery_ms=210h): SOL enters impending_delisting -> flattens.
+    # - Bar 192 (Monday 00:00 UTC rebalance): XRP drops to rank 5 (> exit_rank=4) -> flattens.
+    stream_events: list[MarketStreamEvent] = []
+    for h in range(180, 194):
+        for sym in symbols:
+            r = klines[sym][h]
+            stream_events.append(
+                ClosedKlineEvent(
+                    symbol=sym,
+                    open_time_ms=r["open_time_ms"],
+                    close_time_ms=r["close_time_ms"],
+                    decision_bar_ms=r["decision_bar_ms"],
+                    open=r["open"],
+                    high=r["high"],
+                    low=r["low"],
+                    close=r["close"],
+                    volume=r["volume"],
+                    quote_volume=r["quote_volume"],
+                    trade_count=r["trade_count"],
+                    taker_buy_volume=r["taker_buy_volume"],
+                    taker_buy_quote_volume=r["taker_buy_quote_volume"],
+                    event_time_ms=r["decision_bar_ms"],
+                )
+            )
+
+    portfolio = FactorPortfolioConfig(
+        name="dynamic_universe_flatten_test",
+        factors=(FactorWeight(factor=get_seed_factor("momentum_24h"), weight=1.0),),
+        risk_envelope=RiskEnvelopeConfig(
+            base_gross_leverage=1.0,
+            max_gross_leverage=2.0,
+            max_single_exposure=0.40,
+            no_trade_band=0.01,
+            target_annual_volatility=None,
+            macro_offset=MacroOffsetConfig(enabled=False),
+        ),
+        rebalance_cadence_hours=4,
+    )
+    universe_cfg = UniverseConfig(
+        frequency="weekly",
+        enter_rank=4,
+        exit_rank=4,
+        min_listing_days=1,
+        volume_lookback_days=1,
+        delisting_lead_hours=24,
+    )
+    # Clock sits at end of bar 180 for warmup bootstrap (fresh relative to stream events)
+    bar180_ms = start_ms + 180 * HOUR_MS
+    clock = ManualClock(datetime.fromtimestamp(bar180_ms / 1000.0, tz=UTC))
+    ledger_path = tmp_path / "dynamic_universe.sqlite"
+
+    held_sol_initially = False
+    held_xrp_initially = False
+    flattened_sol_at_delisting = False
+
+    def _on_bar(rep: Any) -> None:
+        nonlocal held_sol_initially, held_xrp_initially, flattened_sol_at_delisting
+        with SQLiteAuditLedger(ledger_path, read_only=True) as ldg:
+            pos_syms = set(ldg.load_positions().keys())
+        if rep.decision_bar_ms == start_ms + 184 * HOUR_MS:
+            held_sol_initially = "SOLUSDT" in pos_syms
+            held_xrp_initially = "XRPUSDT" in pos_syms
+        if rep.decision_bar_ms == start_ms + 186 * HOUR_MS:
+            flattened_sol_at_delisting = "SOLUSDT" not in pos_syms
+
+    res = run_dry_run(
+        portfolio,
+        DryRunConfig(
+            ledger_path=ledger_path,
+            initial_equity=10_000.0,
+            symbols=symbols,
+            warmup_bars=180,
+            use_dynamic_universe=True,
+            universe_config=universe_cfg,
+        ),
+        http=InMemoryHttpTransport(_handler),
+        clock=clock,
+        market_stream=InMemoryMarketStream(stream_events),
+        on_bar=_on_bar,
+    )
+
+    assert res.processed_bars == 14
+    assert held_sol_initially is True
+    assert held_xrp_initially is True
+    assert flattened_sol_at_delisting is True
+    final_syms = {p.symbol for p in res.status.positions}
+    assert "SOLUSDT" not in final_syms
+    assert "XRPUSDT" not in final_syms
+    with SQLiteAuditLedger(ledger_path, read_only=True) as ldg:
+        fills = ldg.load_fills()
+    assert any(f.symbol == "SOLUSDT" and f.reason == "force_flatten" for f in fills)
+    assert any(f.symbol == "XRPUSDT" and f.reason == "force_flatten" for f in fills)
