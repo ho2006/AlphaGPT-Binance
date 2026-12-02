@@ -88,24 +88,40 @@ def test_cli_help_succeeds_for_root_and_all_subcommands(argv: list[str]) -> None
     assert stdout.getvalue().strip() != ""
 
 
-@pytest.mark.parametrize(
-    ("argv", "expected_command"),
-    [
-        (["trade", "--mode", "canary"], "trade --mode canary"),
-        (["trade", "--mode", "live"], "trade --mode live"),
-    ],
-)
-def test_cli_bootstrap_domain_subcommands_are_wired_and_report_unimplemented(
-    argv: list[str],
-    expected_command: str,
+@pytest.mark.parametrize("mode", ["canary", "live"])
+def test_cli_trade_canary_and_live_require_env_credentials_and_forbid_secret_flags(
+    tmp_path: Path,
+    mode: str,
 ) -> None:
     stdout = io.StringIO()
     stderr = io.StringIO()
-    exit_code = run_cli(argv, context=_test_context(), stdout=stdout, stderr=stderr)
+    exit_code = run_cli(
+        [
+            "trade",
+            "--mode",
+            mode,
+            "--seed-factors",
+            "momentum_24h",
+            "--ledger",
+            str(tmp_path / f"{mode}.sqlite"),
+        ],
+        context=_test_context(),
+        stdout=stdout,
+        stderr=stderr,
+    )
 
     assert exit_code == 1
-    assert expected_command in stderr.getvalue()
-    assert "not yet implemented" in stderr.getvalue().lower()
+    assert "BINANCE_API_KEY" in stderr.getvalue()
+
+    # Credentials must NEVER be accepted as CLI flags.
+    with pytest.raises(SystemExit) as exc_info:
+        run_cli(
+            ["trade", "--mode", mode, "--api-key", "forbid"],
+            context=_test_context(),
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+    assert exc_info.value.code == 2
 
 
 def test_cli_trade_dry_run_requires_portfolio_config_or_existing_ledger(tmp_path: Path) -> None:

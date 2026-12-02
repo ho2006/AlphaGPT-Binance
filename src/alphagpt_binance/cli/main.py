@@ -38,12 +38,16 @@ from alphagpt_binance.execution import (
     DryRunConfig,
     ExecutionError,
     KillSwitchConfig,
+    LiveBrokerConfig,
+    LiveMode,
+    LiveRunConfig,
     SQLiteAuditLedger,
     WebhookConfig,
     WebhookProvider,
     acknowledge_kill_switch,
     run_backtest,
     run_dry_run,
+    run_live_trading,
 )
 from alphagpt_binance.factors import FactorError, FactorSpec, get_seed_factor, get_seed_factors
 from alphagpt_binance.portfolio import (
@@ -74,6 +78,7 @@ from alphagpt_binance.runtime import (
     MarketStream,
     MarketStreamError,
     SystemClock,
+    UserDataStream,
     ensure_utc,
 )
 
@@ -86,11 +91,6 @@ COMMAND_NAMES: tuple[str, ...] = (
     "status",
 )
 
-_UNIMPLEMENTED_TRADE_MODES: dict[str, str] = {
-    "canary": "#11",
-    "live": "#11",
-}
-
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -102,6 +102,7 @@ class RuntimeContext:
     http: HttpTransport
     market_stream: MarketStream | None = None
     environ: Mapping[str, str] = field(default_factory=dict)
+    user_stream: UserDataStream | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "environ", MappingProxyType(dict(self.environ)))
@@ -917,6 +918,51 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     trade_parser.add_argument(
+        "--max-reconciliation-mismatches",
+        type=int,
+        default=None,
+        help=(
+            "Kill-Switch consecutive exchange reconciliation mismatch limit "
+            "(default: ALPHAGPT_MAX_RECONCILIATION_MISMATCHES or 1)."
+        ),
+    )
+    trade_parser.add_argument(
+        "--max-bbo-mark-deviation",
+        type=float,
+        default=None,
+        help=(
+            "Live/Canary BBO vs mark price slippage guard fraction "
+            "(default: ALPHAGPT_MAX_BBO_MARK_DEVIATION or 0.005)."
+        ),
+    )
+    trade_parser.add_argument(
+        "--symbol-leverage-cap",
+        type=int,
+        default=None,
+        help=(
+            "Per-contract leverage cap configured during ADR-0005 startup preflight "
+            "(default: ALPHAGPT_SYMBOL_LEVERAGE_CAP or 3)."
+        ),
+    )
+    trade_parser.add_argument(
+        "--canary-max-order-notional",
+        type=float,
+        default=None,
+        help=(
+            "Canary Mode hard per-order notional cap in USDT "
+            "(default: ALPHAGPT_CANARY_MAX_ORDER_NOTIONAL or 50.0)."
+        ),
+    )
+    trade_parser.add_argument(
+        "--canary-max-total-notional",
+        type=float,
+        default=None,
+        help=(
+            "Canary Mode hard total gross notional cap in USDT "
+            "(default: ALPHAGPT_CANARY_MAX_TOTAL_NOTIONAL or 200.0)."
+        ),
+    )
+    trade_parser.add_argument(
         "--flatten-on-kill-switch",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -976,7 +1022,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         dest="as_json",
-        help="Emit the Dry-Run Mode session summary as JSON.",
+        help="Emit the trading session summary as JSON.",
     )
 
     status_parser = subparsers.add_parser(
@@ -1419,6 +1465,7 @@ def _env_float(environ: Mapping[str, str], name: str, *, default: float) -> floa
 def _resolve_trade_portfolio_config(
     args: argparse.Namespace,
     *,
+    mode: str,
     ledger_path: Path,
     environ: Mapping[str, str],
 ) -> FactorPortfolioConfig:
@@ -1443,7 +1490,7 @@ def _resolve_trade_portfolio_config(
         if state is not None:
             return state.load_portfolio_config()
     raise ValueError(
-        "trade --mode dry-run requires --portfolio-config or --seed-factors "
+        f"trade --mode {mode} requires --portfolio-config or --seed-factors "
         "(or an existing initialized --ledger)"
     )
 
@@ -1499,31 +1546,29 @@ def _handle_trade(
             f"Invalid execution mode {mode!r}; expected one of ('dry-run', 'canary', 'live').\n"
         )
         return 1
-    if mode in _UNIMPLEMENTED_TRADE_MODES:
-        tracking = _UNIMPLEMENTED_TRADE_MODES[mode]
-        err.write(
-            f"Command 'trade --mode {mode}' is not yet implemented (tracked in {tracking}).\n"
-        )
-        return 1
+
+    mode_labels = {"dry-run": "Dry-Run Mode", "canary": "Canary Mode", "live": "Live Mode"}
+    default_ledgers = {
+        "dry-run": ".runtime/dry_run.sqlite",
+        "canary": ".runtime/canary.sqlite",
+        "live": ".runtime/live.sqlite",
+    }
 
     try:
         ledger_raw = (
             args.ledger
             if args.ledger is not None
-            else (_env_str(env, "ALPHAGPT_LEDGER_PATH") or ".runtime/dry_run.sqlite")
+            else (_env_str(env, "ALPHAGPT_LEDGER_PATH") or default_ledgers[mode])
         )
         ledger_path = Path(str(ledger_raw))
-        portfolio_cfg = _resolve_trade_portfolio_config(args, ledger_path=ledger_path, environ=env)
+        portfolio_cfg = _resolve_trade_portfolio_config(
+            args, mode=mode, ledger_path=ledger_path, environ=env
+        )
         symbols_raw = (
             args.symbols if args.symbols is not None else _env_str(env, "ALPHAGPT_SYMBOLS")
         )
         symbols = _parse_symbols_arg(symbols_raw)
         store_raw = args.store if args.store is not None else _env_str(env, "ALPHAGPT_STORE_DIR")
-        initial_equity = (
-            float(args.initial_equity)
-            if args.initial_equity is not None
-            else _env_float(env, "ALPHAGPT_INITIAL_EQUITY", default=10_000.0)
-        )
         rest_base_url = (
             str(args.rest_base_url)
             if args.rest_base_url is not None
@@ -1549,6 +1594,11 @@ def _handle_trade(
             if args.max_order_failures is not None
             else _env_int(env, "ALPHAGPT_MAX_ORDER_FAILURES", default=3)
         )
+        max_recon_mismatches = (
+            int(args.max_reconciliation_mismatches)
+            if args.max_reconciliation_mismatches is not None
+            else _env_int(env, "ALPHAGPT_MAX_RECONCILIATION_MISMATCHES", default=1)
+        )
         flatten_on_ks = (
             bool(args.flatten_on_kill_switch)
             if args.flatten_on_kill_switch is not None
@@ -1560,39 +1610,109 @@ def _handle_trade(
             else _env_bool(env, "ALPHAGPT_LOG_JSON", default=False)
         )
         webhook_cfg = _resolve_webhook_config(args, environ=env)
-        cost_model = CostModelConfig(
-            taker_fee_rate=float(args.taker_fee_bps) * 1e-4,
-            base_slippage_bps=float(args.base_slippage_bps),
+        kill_switch_cfg = KillSwitchConfig(
+            stale_feed_threshold_ms=stale_threshold_ms,
+            max_consecutive_order_failures=max_order_failures,
+            max_consecutive_reconciliation_mismatches=max_recon_mismatches,
+            flatten_on_kill_switch=flatten_on_ks,
         )
-        dry_cfg = DryRunConfig(
+        ack_note = str(args.ack_kill_switch) if args.ack_kill_switch is not None else None
+        max_bars = int(args.max_bars) if args.max_bars is not None else None
+        store_dir = Path(str(store_raw)) if store_raw is not None else None
+
+        if mode == "dry-run":
+            initial_equity = (
+                float(args.initial_equity)
+                if args.initial_equity is not None
+                else _env_float(env, "ALPHAGPT_INITIAL_EQUITY", default=10_000.0)
+            )
+            cost_model = CostModelConfig(
+                taker_fee_rate=float(args.taker_fee_bps) * 1e-4,
+                base_slippage_bps=float(args.base_slippage_bps),
+            )
+            dry_cfg = DryRunConfig(
+                ledger_path=ledger_path,
+                initial_equity=initial_equity,
+                cost_model=cost_model,
+                use_bbo_fills=not bool(args.no_bbo_fills),
+                symbols=symbols,
+                store_dir=store_dir,
+                endpoints=DataEndpoints(rest_base_url=rest_base_url),
+                warmup_bars=warmup_bars,
+                poll_interval_seconds=poll_interval,
+                max_bars=max_bars,
+                once=bool(args.once),
+                kill_switch=kill_switch_cfg,
+                webhook=webhook_cfg,
+                acknowledge_kill_switch_note=ack_note,
+                rebaseline_peak_equity=bool(args.rebaseline_peak_equity),
+            )
+            dry_result = run_dry_run(
+                portfolio_cfg,
+                dry_cfg,
+                http=context.http,
+                clock=context.clock,
+                market_stream=context.market_stream,
+                log_stream=err if log_json else None,
+                install_signal_handlers=True,
+            )
+            if args.as_json:
+                out.write(json.dumps(dry_result.to_dict(), indent=2) + "\n")
+            else:
+                out.write(dry_result.format_text_report())
+            return 0
+
+        live_mode = cast(LiveMode, mode)
+        max_bbo_dev = (
+            float(args.max_bbo_mark_deviation)
+            if args.max_bbo_mark_deviation is not None
+            else _env_float(env, "ALPHAGPT_MAX_BBO_MARK_DEVIATION", default=0.005)
+        )
+        symbol_lev_cap = (
+            int(args.symbol_leverage_cap)
+            if args.symbol_leverage_cap is not None
+            else _env_int(env, "ALPHAGPT_SYMBOL_LEVERAGE_CAP", default=3)
+        )
+        canary_order_cap = (
+            float(args.canary_max_order_notional)
+            if args.canary_max_order_notional is not None
+            else _env_float(env, "ALPHAGPT_CANARY_MAX_ORDER_NOTIONAL", default=50.0)
+        )
+        canary_total_cap = (
+            float(args.canary_max_total_notional)
+            if args.canary_max_total_notional is not None
+            else _env_float(env, "ALPHAGPT_CANARY_MAX_TOTAL_NOTIONAL", default=200.0)
+        )
+        live_cfg = LiveRunConfig(
+            mode=live_mode,
             ledger_path=ledger_path,
-            initial_equity=initial_equity,
-            cost_model=cost_model,
-            use_bbo_fills=not bool(args.no_bbo_fills),
             symbols=symbols,
-            store_dir=Path(str(store_raw)) if store_raw is not None else None,
+            store_dir=store_dir,
             endpoints=DataEndpoints(rest_base_url=rest_base_url),
             warmup_bars=warmup_bars,
             poll_interval_seconds=poll_interval,
-            max_bars=int(args.max_bars) if args.max_bars is not None else None,
+            max_bars=max_bars,
             once=bool(args.once),
-            kill_switch=KillSwitchConfig(
-                stale_feed_threshold_ms=stale_threshold_ms,
-                max_consecutive_order_failures=max_order_failures,
-                flatten_on_kill_switch=flatten_on_ks,
+            broker=LiveBrokerConfig(
+                mode=live_mode,
+                max_bbo_mark_deviation=max_bbo_dev,
+                symbol_leverage_cap=symbol_lev_cap,
+                canary_max_order_notional=canary_order_cap,
+                canary_max_total_notional=canary_total_cap,
             ),
+            kill_switch=kill_switch_cfg,
             webhook=webhook_cfg,
-            acknowledge_kill_switch_note=(
-                str(args.ack_kill_switch) if args.ack_kill_switch is not None else None
-            ),
+            acknowledge_kill_switch_note=ack_note,
             rebaseline_peak_equity=bool(args.rebaseline_peak_equity),
         )
-        result = run_dry_run(
+        live_result = run_live_trading(
             portfolio_cfg,
-            dry_cfg,
+            live_cfg,
             http=context.http,
             clock=context.clock,
+            environ=env,
             market_stream=context.market_stream,
+            user_stream=context.user_stream,
             log_stream=err if log_json else None,
             install_signal_handlers=True,
         )
@@ -1607,13 +1727,13 @@ def _handle_trade(
         PortfolioError,
         ValueError,
     ) as exc:
-        err.write(f"Dry-Run Mode failed: {exc}\n")
+        err.write(f"{mode_labels[mode]} failed: {exc}\n")
         return 1
 
     if args.as_json:
-        out.write(json.dumps(result.to_dict(), indent=2) + "\n")
+        out.write(json.dumps(live_result.to_dict(), indent=2) + "\n")
     else:
-        out.write(result.format_text_report())
+        out.write(live_result.format_text_report())
     return 0
 
 

@@ -119,6 +119,17 @@ class AttributionRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class RebalanceJournalEntry:
+    """Persisted rebalance journal row supporting crash-safe mid-rebalance recovery."""
+
+    decision_bar_ms: int
+    status: str
+    target_exposures: Mapping[str, float]
+    started_at_ms: int
+    completed_at_ms: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class StatusPositionSummary:
     """Open contract position summary displayed by `status`."""
 
@@ -707,6 +718,101 @@ class SQLiteAuditLedger:
         rows = self._conn.execute("SELECT symbol, funding_time_ms FROM funding_events").fetchall()
         return {(str(r["symbol"]), int(r["funding_time_ms"])) for r in rows}
 
+    def load_fill_client_order_ids(self, *, decision_bar_ms: int | None = None) -> set[str]:
+        """Return non-null `client_order_id` values already recorded in the fills table."""
+        if decision_bar_ms is not None:
+            rows = self._conn.execute(
+                """
+                SELECT client_order_id FROM fills
+                WHERE decision_bar_ms = ? AND client_order_id IS NOT NULL
+                """,
+                (int(decision_bar_ms),),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT client_order_id FROM fills WHERE client_order_id IS NOT NULL"
+            ).fetchall()
+        return {str(r["client_order_id"]) for r in rows if r["client_order_id"]}
+
+    def record_fill_if_new(
+        self,
+        fill: FillRecord,
+        *,
+        exchange_order_id: str | None = None,
+        client_order_id: str | None = None,
+        now_ms: int,
+    ) -> bool:
+        """Persist a single executed fill atomically, deduplicating by `client_order_id`."""
+        if self._read_only:
+            raise ExecutionError(f"Cannot record fill on read-only ledger {self._path}")
+        with self._conn:
+            if client_order_id:
+                existing = self._conn.execute(
+                    "SELECT 1 FROM fills WHERE client_order_id = ? LIMIT 1",
+                    (client_order_id,),
+                ).fetchone()
+                if existing is not None:
+                    return False
+            self._conn.execute(
+                """
+                INSERT INTO fills (
+                    decision_bar_ms, symbol, side, quantity, signed_quantity,
+                    reference_price, execution_price, notional, fee, slippage_cost,
+                    realized_pnl, reduce_only, reason, exchange_order_id, client_order_id,
+                    recorded_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(fill.decision_bar_ms),
+                    fill.symbol,
+                    fill.side,
+                    float(fill.quantity),
+                    float(fill.signed_quantity),
+                    float(fill.reference_price),
+                    float(fill.execution_price),
+                    float(fill.notional),
+                    float(fill.fee),
+                    float(fill.slippage_cost),
+                    float(fill.realized_pnl),
+                    1 if fill.reduce_only else 0,
+                    fill.reason,
+                    exchange_order_id,
+                    client_order_id,
+                    int(now_ms),
+                ),
+            )
+        return True
+
+    def load_in_progress_rebalance(self) -> RebalanceJournalEntry | None:
+        """Return the active in-progress rebalance journal entry if a prior run crashed."""
+        state = self.load_state()
+        if state is None or state.in_progress_decision_bar_ms is None:
+            return None
+        row = self._conn.execute(
+            """
+            SELECT * FROM rebalance_journal
+            WHERE decision_bar_ms = ? AND status = 'in_progress'
+            """,
+            (int(state.in_progress_decision_bar_ms),),
+        ).fetchone()
+        if row is None:
+            return None
+        raw_targets = json.loads(str(row["target_exposures_json"] or "{}"))
+        targets = (
+            {str(k).upper(): float(v) for k, v in raw_targets.items()}
+            if isinstance(raw_targets, dict)
+            else {}
+        )
+        return RebalanceJournalEntry(
+            decision_bar_ms=int(row["decision_bar_ms"]),
+            status=str(row["status"]),
+            target_exposures=targets,
+            started_at_ms=int(row["started_at_ms"]),
+            completed_at_ms=(
+                int(row["completed_at_ms"]) if row["completed_at_ms"] is not None else None
+            ),
+        )
+
     def load_latest_equity_snapshot(self) -> EquitySnapshotRecord | None:
         """Load the most recent persisted Decision Bar equity snapshot."""
         row = self._conn.execute(
@@ -1011,6 +1117,13 @@ class SQLiteAuditLedger:
                 cl_id: str | None = None
                 if fill_order_ids is not None and idx < len(fill_order_ids):
                     ex_id, cl_id = fill_order_ids[idx]
+                if cl_id:
+                    existing_fill = self._conn.execute(
+                        "SELECT 1 FROM fills WHERE client_order_id = ? LIMIT 1",
+                        (cl_id,),
+                    ).fetchone()
+                    if existing_fill is not None:
+                        continue
                 self._conn.execute(
                     """
                     INSERT INTO fills (
@@ -1181,6 +1294,13 @@ class SQLiteAuditLedger:
                 cl_id: str | None = None
                 if fill_order_ids is not None and idx < len(fill_order_ids):
                     ex_id, cl_id = fill_order_ids[idx]
+                if cl_id:
+                    existing_fill = self._conn.execute(
+                        "SELECT 1 FROM fills WHERE client_order_id = ? LIMIT 1",
+                        (cl_id,),
+                    ).fetchone()
+                    if existing_fill is not None:
+                        continue
                 self._conn.execute(
                     """
                     INSERT INTO fills (
