@@ -894,3 +894,150 @@ def fetch_rest_metrics_5m(
             )
         )
     return merged
+
+
+@dataclass(frozen=True, slots=True)
+class BookTickerSnapshot:
+    """Public Binance USD-M best bid/offer (BBO) snapshot from `/fapi/v1/ticker/bookTicker`."""
+
+    symbol: str
+    bid_price: float
+    bid_qty: float
+    ask_price: float
+    ask_qty: float
+    time_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class PremiumIndexSnapshot:
+    """Public Binance USD-M mark price and funding snapshot from `/fapi/v1/premiumIndex`."""
+
+    symbol: str
+    mark_price: float
+    index_price: float
+    last_funding_rate: float
+    next_funding_time_ms: int
+    time_ms: int
+
+
+def fetch_book_tickers(
+    http: HttpTransport,
+    endpoints: DataEndpoints | None = None,
+    *,
+    symbols: Sequence[str] | None = None,
+) -> dict[str, BookTickerSnapshot]:
+    """Fetch live public BBO quotes from `/fapi/v1/ticker/bookTicker` (zero auth)."""
+    resolved = endpoints if endpoints is not None else DataEndpoints()
+    url = f"{resolved.rest_base_url}/fapi/v1/ticker/bookTicker"
+    allowed = (
+        frozenset(sym.strip().upper() for sym in symbols if sym.strip())
+        if symbols is not None
+        else None
+    )
+    params: dict[str, str] = {}
+    if allowed is not None and len(allowed) == 1:
+        params["symbol"] = next(iter(allowed))
+
+    resp = http.send(HttpRequest(method="GET", url=url, params=params))
+    resp.raise_for_status()
+    payload = resp.json()
+    entries: list[Any]
+    if isinstance(payload, list):
+        entries = payload
+    elif isinstance(payload, dict):
+        entries = [payload]
+    else:
+        raise DataValidationError("Malformed /fapi/v1/ticker/bookTicker payload")
+
+    out: dict[str, BookTickerSnapshot] = {}
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        sym = str(item.get("symbol", "")).strip().upper()
+        if not sym or (allowed is not None and sym not in allowed):
+            continue
+        bid_px = _parse_float_required(
+            str(item.get("bidPrice", "")), field_name="bidPrice", source=f"rest:bookTicker/{sym}"
+        )
+        ask_px = _parse_float_required(
+            str(item.get("askPrice", "")), field_name="askPrice", source=f"rest:bookTicker/{sym}"
+        )
+        if bid_px <= 0.0 or ask_px <= 0.0 or ask_px < bid_px:
+            raise DataValidationError(
+                f"Invalid BBO quote for {sym}: bid={bid_px!r}, ask={ask_px!r}"
+            )
+        out[sym] = BookTickerSnapshot(
+            symbol=sym,
+            bid_price=bid_px,
+            bid_qty=float(item.get("bidQty", 0.0)),
+            ask_price=ask_px,
+            ask_qty=float(item.get("askQty", 0.0)),
+            time_ms=int(item.get("time", 0)),
+        )
+    return out
+
+
+def fetch_premium_index(
+    http: HttpTransport,
+    endpoints: DataEndpoints | None = None,
+    *,
+    symbols: Sequence[str] | None = None,
+) -> dict[str, PremiumIndexSnapshot]:
+    """Fetch public mark price and Funding Settlement rate snapshot from `/fapi/v1/premiumIndex`."""
+    resolved = endpoints if endpoints is not None else DataEndpoints()
+    url = f"{resolved.rest_base_url}/fapi/v1/premiumIndex"
+    allowed = (
+        frozenset(sym.strip().upper() for sym in symbols if sym.strip())
+        if symbols is not None
+        else None
+    )
+    params: dict[str, str] = {}
+    if allowed is not None and len(allowed) == 1:
+        params["symbol"] = next(iter(allowed))
+
+    resp = http.send(HttpRequest(method="GET", url=url, params=params))
+    resp.raise_for_status()
+    payload = resp.json()
+    entries: list[Any]
+    if isinstance(payload, list):
+        entries = payload
+    elif isinstance(payload, dict):
+        entries = [payload]
+    else:
+        raise DataValidationError("Malformed /fapi/v1/premiumIndex payload")
+
+    out: dict[str, PremiumIndexSnapshot] = {}
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        sym = str(item.get("symbol", "")).strip().upper()
+        if not sym or (allowed is not None and sym not in allowed):
+            continue
+        mark_px = _parse_float_required(
+            str(item.get("markPrice", "")),
+            field_name="markPrice",
+            source=f"rest:premiumIndex/{sym}",
+        )
+        index_px = _parse_float_required(
+            str(item.get("indexPrice", "")),
+            field_name="indexPrice",
+            source=f"rest:premiumIndex/{sym}",
+        )
+        if mark_px <= 0.0 or index_px <= 0.0:
+            raise DataValidationError(
+                f"Invalid mark/index price for {sym}: mark={mark_px!r}, index={index_px!r}"
+            )
+        rate = _parse_float_required(
+            str(item.get("lastFundingRate", "0.0")),
+            field_name="lastFundingRate",
+            source=f"rest:premiumIndex/{sym}",
+        )
+        out[sym] = PremiumIndexSnapshot(
+            symbol=sym,
+            mark_price=mark_px,
+            index_price=index_px,
+            last_funding_rate=rate,
+            next_funding_time_ms=int(item.get("nextFundingTime", 0)),
+            time_ms=int(item.get("time", 0)),
+        )
+    return out
