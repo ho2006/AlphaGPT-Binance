@@ -1540,7 +1540,7 @@ def test_graceful_signal_shutdown_checkpoints_sqlite_cleanly_in_subprocess(
         "text": True,
         "env": env,
     }
-    if os.name == "nt":
+    if sys.platform == "win32":
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
 
     proc = subprocess.Popen(
@@ -1562,7 +1562,7 @@ def test_graceful_signal_shutdown_checkpoints_sqlite_cleanly_in_subprocess(
             time.sleep(0.05)
         assert ready_file.exists(), f"Subprocess failed before ready: {proc.communicate(timeout=5)}"
 
-        if os.name == "nt":
+        if sys.platform == "win32":
             proc.send_signal(signal.CTRL_BREAK_EVENT)
         else:
             proc.send_signal(signal.SIGTERM)
