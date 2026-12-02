@@ -1,4 +1,4 @@
-"""Pure-CPU unified Broker protocol, compounding BacktestBroker, and historical replay."""
+"""Pure-CPU unified Broker protocol, DryRunBroker, Kill-Switch, Webhook notifier, and lifecycle."""
 
 from __future__ import annotations
 
@@ -46,6 +46,14 @@ from alphagpt_binance.execution.feed import (
     PublicMainnetFeed,
     PublicMainnetFeedConfig,
 )
+from alphagpt_binance.execution.kill_switch import (
+    KillSwitchActiveError,
+    KillSwitchConfig,
+    KillSwitchGuard,
+    KillSwitchReason,
+    KillSwitchTriggerEvent,
+    acknowledge_kill_switch,
+)
 from alphagpt_binance.execution.ledger import (
     LEDGER_SCHEMA_VERSION,
     AttributionRecord,
@@ -57,6 +65,21 @@ from alphagpt_binance.execution.ledger import (
     SQLiteAuditLedger,
     StatusPositionSummary,
 )
+from alphagpt_binance.execution.lifecycle import GracefulShutdownController
+from alphagpt_binance.execution.observability import (
+    WEBHOOK_PROVIDERS,
+    AlertSeverity,
+    LogLevel,
+    NotificationMessage,
+    StructuredJsonLogger,
+    WebhookConfig,
+    WebhookDeliveryResult,
+    WebhookNotifier,
+    WebhookProvider,
+    format_webhook_payload,
+    redact_sensitive_data,
+    redact_url,
+)
 
 __all__ = [
     "ATTRIBUTION_SCHEMA",
@@ -64,7 +87,9 @@ __all__ = [
     "FILLS_SCHEMA",
     "FUNDING_EVENTS_SCHEMA",
     "LEDGER_SCHEMA_VERSION",
+    "WEBHOOK_PROVIDERS",
     "AccountSnapshot",
+    "AlertSeverity",
     "AttributionRecord",
     "BacktestBroker",
     "BacktestBrokerConfig",
@@ -88,7 +113,15 @@ __all__ = [
     "FillRecord",
     "FundingEvent",
     "FundingSettlementInput",
+    "GracefulShutdownController",
+    "KillSwitchActiveError",
+    "KillSwitchConfig",
+    "KillSwitchGuard",
+    "KillSwitchReason",
+    "KillSwitchTriggerEvent",
     "LiquidationEvent",
+    "LogLevel",
+    "NotificationMessage",
     "OrderSide",
     "PositionSnapshot",
     "PublicMainnetFeed",
@@ -100,10 +133,19 @@ __all__ = [
     "RuntimeStatusSnapshot",
     "SQLiteAuditLedger",
     "StatusPositionSummary",
+    "StructuredJsonLogger",
+    "WebhookConfig",
+    "WebhookDeliveryResult",
+    "WebhookNotifier",
+    "WebhookProvider",
+    "acknowledge_kill_switch",
     "compute_dynamic_slippage_frac",
     "compute_maintenance_margin",
     "export_backtest_result",
+    "format_webhook_payload",
     "quantize_step_size",
+    "redact_sensitive_data",
+    "redact_url",
     "run_backtest",
     "run_dry_run",
 ]

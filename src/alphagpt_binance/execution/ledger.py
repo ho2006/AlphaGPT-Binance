@@ -878,6 +878,168 @@ class SQLiteAuditLedger:
                 ),
             )
 
+    def acknowledge_kill_switch(
+        self,
+        *,
+        operator_note: str,
+        now_ms: int,
+        rebaseline_peak_equity: bool = False,
+    ) -> RuntimeLedgerState:
+        """Explicitly clear a latched Kill-Switch after operator review and persist audit trail."""
+        cleaned_note = operator_note.strip()
+        if not cleaned_note:
+            raise ValueError("operator_note must be non-empty when acknowledging a Kill-Switch")
+        if self._read_only:
+            raise ExecutionError(f"Cannot acknowledge Kill-Switch on read-only ledger {self._path}")
+
+        state = self.load_state()
+        if state is None:
+            raise ExecutionError(f"SQLite audit ledger at {self._path} is empty/uninitialized")
+
+        updated_engine_state = dict(state.engine_state)
+        if updated_engine_state:
+            updated_engine_state["kill_switch_triggered"] = False
+
+        ack_details: dict[str, Any] = {
+            "acknowledged": True,
+            "acknowledged_at_ms": int(now_ms),
+            "operator_note": cleaned_note,
+            "previous_reason": state.kill_switch_reason,
+            "previous_triggered_at_ms": state.kill_switch_triggered_at_ms,
+            "rebaselined_peak_equity": bool(rebaseline_peak_equity),
+        }
+
+        next_peak = state.peak_equity
+        if rebaseline_peak_equity:
+            positions = self.load_positions()
+            current_equity = state.wallet_balance + sum(
+                pos.unrealized_pnl for pos in positions.values()
+            )
+            if math.isfinite(current_equity) and current_equity > 0.0:
+                next_peak = current_equity
+
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE runtime_state
+                SET kill_switch_active = 0,
+                    kill_switch_reason = NULL,
+                    kill_switch_triggered_at_ms = NULL,
+                    kill_switch_details_json = ?,
+                    carried_attribution_json = ?,
+                    peak_equity = ?,
+                    last_dd_scale = 1.0,
+                    updated_at_ms = ?
+                WHERE id = 1
+                """,
+                (
+                    json.dumps(ack_details),
+                    json.dumps(updated_engine_state),
+                    float(next_peak),
+                    int(now_ms),
+                ),
+            )
+        refreshed = self.load_state()
+        if refreshed is None:
+            raise ExecutionError(f"Failed to reload ledger state at {self._path}")
+        return refreshed
+
+    def record_kill_switch_flatten(
+        self,
+        *,
+        account: AccountSnapshot,
+        positions: Mapping[str, PositionSnapshot],
+        fills: Sequence[FillRecord],
+        now_ms: int,
+        fill_order_ids: Sequence[tuple[str | None, str | None]] | None = None,
+    ) -> None:
+        """Atomically persist positions, wallet balance, and flatten fills after Kill-Switch."""
+        if self._read_only:
+            raise ExecutionError(
+                f"Cannot record Kill-Switch flatten on read-only ledger {self._path}"
+            )
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE runtime_state
+                SET wallet_balance = ?,
+                    peak_equity = MAX(peak_equity, ?),
+                    prev_equity = ?,
+                    cumulative_fees = ?,
+                    cumulative_slippage_cost = ?,
+                    cumulative_funding_pnl = ?,
+                    cumulative_realized_pnl = ?,
+                    updated_at_ms = ?
+                WHERE id = 1
+                """,
+                (
+                    float(account.wallet_balance),
+                    float(account.peak_equity),
+                    float(account.equity),
+                    float(account.cumulative_fees),
+                    float(account.cumulative_slippage_cost),
+                    float(account.cumulative_funding_pnl),
+                    float(account.cumulative_realized_pnl),
+                    int(now_ms),
+                ),
+            )
+            self._conn.execute("DELETE FROM positions")
+            for sym in sorted(positions):
+                pos = positions[sym]
+                if abs(pos.quantity) <= 1e-12:
+                    continue
+                self._conn.execute(
+                    """
+                    INSERT INTO positions (
+                        symbol, quantity, entry_price, mark_price,
+                        notional, unrealized_pnl, maintenance_margin, updated_at_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        pos.symbol,
+                        float(pos.quantity),
+                        float(pos.entry_price),
+                        float(pos.mark_price),
+                        float(pos.notional),
+                        float(pos.unrealized_pnl),
+                        float(pos.maintenance_margin),
+                        int(now_ms),
+                    ),
+                )
+            for idx, fill in enumerate(fills):
+                ex_id: str | None = None
+                cl_id: str | None = None
+                if fill_order_ids is not None and idx < len(fill_order_ids):
+                    ex_id, cl_id = fill_order_ids[idx]
+                self._conn.execute(
+                    """
+                    INSERT INTO fills (
+                        decision_bar_ms, symbol, side, quantity, signed_quantity,
+                        reference_price, execution_price, notional, fee, slippage_cost,
+                        realized_pnl, reduce_only, reason, exchange_order_id, client_order_id,
+                        recorded_at_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        int(fill.decision_bar_ms),
+                        fill.symbol,
+                        fill.side,
+                        float(fill.quantity),
+                        float(fill.signed_quantity),
+                        float(fill.reference_price),
+                        float(fill.execution_price),
+                        float(fill.notional),
+                        float(fill.fee),
+                        float(fill.slippage_cost),
+                        float(fill.realized_pnl),
+                        1 if fill.reduce_only else 0,
+                        fill.reason,
+                        ex_id,
+                        cl_id,
+                        int(now_ms),
+                    ),
+                )
+
     def commit_decision_bar(
         self,
         *,

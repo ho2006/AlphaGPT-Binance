@@ -1,0 +1,35 @@
+# Version control & editor metadata
+.git/
+.github/
+.gitignore
+.vscode/
+.idea/
+
+# Python virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Local market data, runtime state, SQLite ledgers, logs, and research artifacts
+data/
+artifacts/
+outputs/
+runs/
+.runtime/
+state/
+*.sqlite*
+*.db*
+*.log
+*.parquet
+
+# Tests and docs not needed in the production runtime image
+tests/
+docs/

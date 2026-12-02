@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -145,11 +145,13 @@ class PublicMainnetFeed:
         clock: Clock,
         config: PublicMainnetFeedConfig | None = None,
         market_stream: MarketStream | None = None,
+        wait_fn: Callable[[float], None] | None = None,
     ) -> None:
         self._http = http
         self._clock = clock
         self._config = config if config is not None else PublicMainnetFeedConfig()
         self._stream = market_stream
+        self._wait_fn = wait_fn
 
         needed = set(_REQUIRED_EXECUTION_FIELDS) | set(self._config.required_fields)
         unknown = needed - CANONICAL_FIELDS
@@ -721,7 +723,10 @@ class PublicMainnetFeed:
                     (target_bar_ms - now_ms) / 1000.0,
                 ),
             )
-            self._clock.sleep(wait_seconds)
+            if self._wait_fn is not None:
+                self._wait_fn(wait_seconds)
+            else:
+                self._clock.sleep(wait_seconds)
             now_ms = self._clock.now_ms()
             latest_closed_ms = (now_ms // HOUR_MS) * HOUR_MS
             if target_bar_ms > latest_closed_ms:

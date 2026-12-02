@@ -184,6 +184,24 @@ class DryRunBroker(BacktestBroker):
             for sym, pos in positions.items()
             if abs(float(pos.quantity)) > 1e-12
         }
+        # Seed last known market states from persisted mark prices so emergency Kill-Switch
+        # force_flatten or account inspection works immediately after restart before a new bar.
+        for sym, pos in positions.items():
+            clean_sym = sym.strip().upper()
+            if clean_sym in self._positions and clean_sym not in self._market_states:
+                px = float(pos.mark_price) if pos.mark_price > 0.0 else float(pos.entry_price)
+                if math.isfinite(px) and px > 0.0:
+                    self._market_states[clean_sym] = BarMarketState(
+                        decision_bar_ms=int(decision_bar_ms),
+                        open_time_ms=max(0, int(decision_bar_ms) - 3_600_000),
+                        close=px,
+                        high=px,
+                        low=px,
+                        quote_volume=0.0,
+                        mark_close=px,
+                        mark_high=px,
+                        mark_low=px,
+                    )
         self._fills = list(fills)
         self._funding_events = list(funding_events)
         self._settled_funding_keys = {

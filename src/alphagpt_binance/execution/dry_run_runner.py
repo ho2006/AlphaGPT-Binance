@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TextIO
 
 import numpy as np
 import numpy.typing as npt
@@ -26,7 +26,18 @@ from alphagpt_binance.execution.feed import (
     PublicMainnetFeed,
     PublicMainnetFeedConfig,
 )
+from alphagpt_binance.execution.kill_switch import (
+    KillSwitchConfig,
+    KillSwitchGuard,
+    acknowledge_kill_switch,
+)
 from alphagpt_binance.execution.ledger import RuntimeStatusSnapshot, SQLiteAuditLedger
+from alphagpt_binance.execution.lifecycle import GracefulShutdownController
+from alphagpt_binance.execution.observability import (
+    StructuredJsonLogger,
+    WebhookConfig,
+    WebhookNotifier,
+)
 from alphagpt_binance.factors.ast import FactorNode, FieldNode, OpNode
 from alphagpt_binance.factors.cpu import evaluate_factor_catalog
 from alphagpt_binance.portfolio.config import FactorPortfolioConfig
@@ -36,7 +47,7 @@ from alphagpt_binance.portfolio.construction import (
     compute_causal_macro_offset,
     compute_lagged_annual_volatility,
 )
-from alphagpt_binance.runtime.clock import Clock
+from alphagpt_binance.runtime.clock import Clock, SystemClock
 from alphagpt_binance.runtime.http import HttpTransport
 from alphagpt_binance.runtime.stream import MarketStream
 
@@ -71,6 +82,10 @@ class DryRunConfig:
     poll_interval_seconds: float = 5.0
     max_bars: int | None = None
     once: bool = False
+    kill_switch: KillSwitchConfig = field(default_factory=KillSwitchConfig)
+    webhook: WebhookConfig | None = None
+    acknowledge_kill_switch_note: str | None = None
+    rebaseline_peak_equity: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +99,8 @@ class DryRunBarReport:
     funding_event_count: int
     account_after: AccountSnapshot
     reconciliation: ReconciliationReport
+    kill_switch_triggered: bool = False
+    kill_switch_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,11 +163,17 @@ class DryRunSession:
         ledger: SQLiteAuditLedger,
         clock: Clock,
         initial_equity: float,
+        kill_switch_config: KillSwitchConfig | None = None,
+        logger: StructuredJsonLogger | None = None,
+        notifier: WebhookNotifier | None = None,
+        enforce_startup_latch: bool = True,
     ) -> None:
         self._portfolio_config = portfolio_config
         self._broker = broker
         self._ledger = ledger
         self._clock = clock
+        self._logger = logger
+        self._notifier = notifier
         self._engine = FactorPortfolioEngine(portfolio_config)
 
         state = self._ledger.initialize_or_load(
@@ -188,6 +211,19 @@ class DryRunSession:
             if state.kill_switch_active:
                 self._engine.latch_kill_switch()
 
+        self._kill_switch = KillSwitchGuard(
+            ledger=self._ledger,
+            clock=self._clock,
+            mode="dry-run",
+            portfolio_name=portfolio_config.name,
+            config=kill_switch_config,
+            default_drawdown_kill_threshold=portfolio_config.risk_envelope.drawdown_kill_threshold,
+            logger=self._logger,
+            notifier=self._notifier,
+        )
+        if enforce_startup_latch:
+            self._kill_switch.enforce_startup_latch()
+
     @property
     def broker(self) -> DryRunBroker:
         return self._broker
@@ -197,11 +233,76 @@ class DryRunSession:
         return self._engine
 
     @property
+    def kill_switch(self) -> KillSwitchGuard:
+        return self._kill_switch
+
+    @property
     def last_decision_bar_ms(self) -> int:
         return self._last_decision_bar_ms
 
+    def _finalize_kill_switch_bar(
+        self,
+        *,
+        bar_ms: int,
+        ks_reason: str,
+        flattened: bool,
+        flatten_fills: tuple[FillRecord, ...],
+        funding_events: tuple[Any, ...],
+        bar_funding_pnl: float,
+        attribution: BarAttribution | None,
+    ) -> DryRunBarReport:
+        self._engine.latch_kill_switch()
+        snap_post = self._broker.get_account_snapshot()
+        self._prev_equity = snap_post.equity
+        self._last_decision_bar_ms = bar_ms
+        self._has_processed_bar = True
+
+        bar_fees = sum(f.fee for f in flatten_fills)
+        bar_slippage = sum(f.slippage_cost for f in flatten_fills)
+        bar_turnover = (
+            sum(f.notional for f in flatten_fills) / snap_post.equity
+            if snap_post.equity > 0.0
+            else 0.0
+        )
+        # Flatten fills were already persisted atomically by KillSwitchGuard.trigger().
+        self._ledger.commit_decision_bar(
+            decision_bar_ms=bar_ms,
+            account=snap_post,
+            positions=self._broker.get_positions(),
+            fills=(),
+            funding_events=funding_events,
+            attribution=attribution,
+            rebalanced=flattened,
+            bar_fees=bar_fees,
+            bar_slippage_cost=bar_slippage,
+            bar_funding_pnl=bar_funding_pnl,
+            bar_turnover=bar_turnover,
+            vol_scale=self._last_vol_scale,
+            drawdown_scale=0.0,
+            liquidation_clearance=self._broker.liquidation_clearance,
+            prev_equity=self._prev_equity,
+            lagged_returns=self._lagged_returns,
+            engine_state=self._engine.export_state(),
+            now_ms=self._clock.now_ms(),
+            kill_switch_triggered=True,
+            kill_switch_reason=ks_reason,
+        )
+        return DryRunBarReport(
+            decision_bar_ms=bar_ms,
+            skipped_idempotent=False,
+            rebalanced=flattened,
+            fill_count=len(flatten_fills),
+            funding_event_count=len(funding_events),
+            account_after=snap_post,
+            reconciliation=self._broker.reconcile(),
+            kill_switch_triggered=True,
+            kill_switch_reason=ks_reason,
+        )
+
     def process_decision_bar(self, snapshot: DecisionBarSnapshot) -> DryRunBarReport:
         """Process one closed Decision Bar causally and commit atomically to SQLite."""
+        self._kill_switch.enforce_startup_latch()
+
         bar_ms = snapshot.decision_bar_ms
         if bar_ms <= self._last_decision_bar_ms:
             return DryRunBarReport(
@@ -223,6 +324,23 @@ class DryRunSession:
                 f"FactorPanel tail bar {int(panel.decision_bars_ms[t_idx])} != snapshot {bar_ms}"
             )
 
+        # 0. Guard against stale market data (> stale_feed_threshold_ms) before trading.
+        stale_event = self._kill_switch.check_market_freshness(
+            event_received_at_ms=snapshot.event_received_at_ms,
+            decision_bar_ms=bar_ms,
+            broker=self._broker,
+        )
+        if stale_event is not None:
+            return self._finalize_kill_switch_bar(
+                bar_ms=bar_ms,
+                ks_reason=stale_event.reason,
+                flattened=stale_event.flattened,
+                flatten_fills=stale_event.flatten_fills,
+                funding_events=(),
+                bar_funding_pnl=0.0,
+                attribution=None,
+            )
+
         # 1. Advance market states + live BBO and settle scheduled Funding Settlements.
         self._broker.advance_bar(
             bar_ms,
@@ -239,6 +357,23 @@ class DryRunSession:
                 self._lagged_returns.append((snap_pre.equity / self._prev_equity) - 1.0)
             else:
                 self._lagged_returns.append(0.0)
+
+        # 2b. Automated hard-drawdown Kill-Switch guard (honors flatten_on_kill_switch config).
+        dd_ks_event = self._kill_switch.check_drawdown(
+            snap_pre,
+            decision_bar_ms=bar_ms,
+            broker=self._broker,
+        )
+        if dd_ks_event is not None:
+            return self._finalize_kill_switch_bar(
+                bar_ms=bar_ms,
+                ks_reason=dd_ks_event.reason,
+                flattened=dd_ks_event.flattened,
+                flatten_fills=dd_ks_event.flatten_fills,
+                funding_events=settled_funding,
+                bar_funding_pnl=bar_funding_pnl,
+                attribution=None,
+            )
 
         # 3. Evaluate causal Factors over the panel and slice the current Decision Bar.
         factor_outputs = evaluate_factor_catalog(self._portfolio_config.factor_specs, panel)
@@ -279,6 +414,8 @@ class DryRunSession:
         fills_this_bar: tuple[FillRecord, ...] = ()
         rebalanced = False
         attribution: BarAttribution
+        prev_dd_scale = self._last_dd_scale
+        drawdown_brake_activated = False
 
         if not snap_pre.liquidated and (
             is_cadence_bar or exited_held or urgent_dd_half or urgent_kill
@@ -310,6 +447,10 @@ class DryRunSession:
             )
             self._last_vol_scale = decision.vol_scale
             self._last_dd_scale = decision.drawdown_scale
+            drawdown_brake_activated = (
+                decision.drawdown_scale <= 0.5 < prev_dd_scale
+                and not decision.kill_switch_triggered
+            )
 
             exec_targets = {
                 sym: exp
@@ -324,19 +465,45 @@ class DryRunSession:
                 target_exposures=exec_targets,
                 now_ms=self._clock.now_ms(),
             )
-            rebal_res = self._broker.execute_target_exposures(
-                bar_ms,
-                exec_targets,
-                force_flatten_symbols=exec_force,
-                reason="kill_switch" if decision.kill_switch_triggered else "rebalance",
-            )
-            rebalanced = True
-            fills_this_bar = rebal_res.fills
-            bar_fees = sum(f.fee for f in fills_this_bar)
-            bar_slippage = sum(f.slippage_cost for f in fills_this_bar)
-            if snap_pre.equity > 0.0:
-                bar_turnover = sum(f.notional for f in fills_this_bar) / snap_pre.equity
-            attribution = decision.attribution
+            try:
+                rebal_res = self._broker.execute_target_exposures(
+                    bar_ms,
+                    exec_targets,
+                    force_flatten_symbols=exec_force,
+                    reason="kill_switch" if decision.kill_switch_triggered else "rebalance",
+                )
+            except Exception as exc:
+                order_ks = self._kill_switch.record_order_failure(
+                    error=str(exc),
+                    decision_bar_ms=bar_ms,
+                    broker=self._broker,
+                )
+                if order_ks is not None:
+                    return self._finalize_kill_switch_bar(
+                        bar_ms=bar_ms,
+                        ks_reason=order_ks.reason,
+                        flattened=order_ks.flattened,
+                        flatten_fills=order_ks.flatten_fills,
+                        funding_events=settled_funding,
+                        bar_funding_pnl=bar_funding_pnl,
+                        attribution=decision.attribution,
+                    )
+                attribution = self._engine.attribute_held_bar(
+                    decision_bar_ms=bar_ms,
+                    symbols=panel.symbols,
+                    universe_mask=panel.universe_mask[t_idx],
+                    factor_values=bar_factor_slices,
+                    current_exposures=cur_exposures,
+                )
+            else:
+                self._kill_switch.record_order_success()
+                rebalanced = True
+                fills_this_bar = rebal_res.fills
+                bar_fees = sum(f.fee for f in fills_this_bar)
+                bar_slippage = sum(f.slippage_cost for f in fills_this_bar)
+                if snap_pre.equity > 0.0:
+                    bar_turnover = sum(f.notional for f in fills_this_bar) / snap_pre.equity
+                attribution = decision.attribution
         else:
             attribution = self._engine.attribute_held_bar(
                 decision_bar_ms=bar_ms,
@@ -344,6 +511,52 @@ class DryRunSession:
                 universe_mask=panel.universe_mask[t_idx],
                 factor_values=bar_factor_slices,
                 current_exposures=cur_exposures,
+            )
+
+        # 4. Reconcile Broker state; persistent mismatch triggers Kill-Switch.
+        recon = self._broker.reconcile()
+        recon_ks = self._kill_switch.check_reconciliation(recon, broker=self._broker)
+        if recon_ks is not None:
+            # First commit any fills already produced in this bar before Kill-Switch flatten
+            # was recorded by KillSwitchGuard.trigger().
+            self._engine.latch_kill_switch()
+            snap_post = self._broker.get_account_snapshot()
+            self._prev_equity = snap_post.equity
+            self._last_decision_bar_ms = bar_ms
+            self._has_processed_bar = True
+            self._ledger.commit_decision_bar(
+                decision_bar_ms=bar_ms,
+                account=snap_post,
+                positions=self._broker.get_positions(),
+                fills=fills_this_bar,
+                funding_events=settled_funding,
+                attribution=attribution,
+                rebalanced=rebalanced or recon_ks.flattened,
+                bar_fees=bar_fees + sum(f.fee for f in recon_ks.flatten_fills),
+                bar_slippage_cost=bar_slippage
+                + sum(f.slippage_cost for f in recon_ks.flatten_fills),
+                bar_funding_pnl=bar_funding_pnl,
+                bar_turnover=bar_turnover,
+                vol_scale=self._last_vol_scale,
+                drawdown_scale=0.0,
+                liquidation_clearance=self._broker.liquidation_clearance,
+                prev_equity=self._prev_equity,
+                lagged_returns=self._lagged_returns,
+                engine_state=self._engine.export_state(),
+                now_ms=self._clock.now_ms(),
+                kill_switch_triggered=True,
+                kill_switch_reason=recon_ks.reason,
+            )
+            return DryRunBarReport(
+                decision_bar_ms=bar_ms,
+                skipped_idempotent=False,
+                rebalanced=rebalanced or recon_ks.flattened,
+                fill_count=len(fills_this_bar) + len(recon_ks.flatten_fills),
+                funding_event_count=len(settled_funding),
+                account_after=snap_post,
+                reconciliation=recon,
+                kill_switch_triggered=True,
+                kill_switch_reason=recon_ks.reason,
             )
 
         snap_post = self._broker.get_account_snapshot()
@@ -377,6 +590,57 @@ class DryRunSession:
             now_ms=self._clock.now_ms(),
         )
 
+        # 5. Structured JSON logging & fault-isolated Webhook notifications.
+        if drawdown_brake_activated:
+            if self._logger is not None:
+                self._logger.warning(
+                    "drawdown_brake_active",
+                    portfolio_name=self._portfolio_config.name,
+                    decision_bar_ms=bar_ms,
+                    drawdown=snap_post.drawdown,
+                    drawdown_half_threshold=risk.drawdown_half_threshold,
+                    drawdown_scale=self._last_dd_scale,
+                    equity=snap_post.equity,
+                    peak_equity=snap_post.peak_equity,
+                )
+            if self._notifier is not None:
+                self._notifier.notify_drawdown_brake(
+                    mode="dry-run",
+                    portfolio_name=self._portfolio_config.name,
+                    decision_bar_ms=bar_ms,
+                    account=snap_post,
+                    drawdown_half_threshold=risk.drawdown_half_threshold,
+                    drawdown_scale=self._last_dd_scale,
+                )
+
+        if rebalanced:
+            post_positions = self._broker.get_positions()
+            if self._logger is not None:
+                self._logger.info(
+                    "rebalance_completed",
+                    portfolio_name=self._portfolio_config.name,
+                    decision_bar_ms=bar_ms,
+                    equity=snap_post.equity,
+                    drawdown=snap_post.drawdown,
+                    gross_leverage=snap_post.gross_leverage,
+                    net_exposure=snap_post.net_exposure,
+                    fill_count=len(fills_this_bar),
+                    bar_fees=bar_fees,
+                    bar_funding_pnl=bar_funding_pnl,
+                    open_positions=len(post_positions),
+                )
+            if self._notifier is not None:
+                self._notifier.notify_rebalance_summary(
+                    mode="dry-run",
+                    portfolio_name=self._portfolio_config.name,
+                    decision_bar_ms=bar_ms,
+                    account=snap_post,
+                    positions=post_positions,
+                    fill_count=len(fills_this_bar),
+                    bar_funding_pnl=bar_funding_pnl,
+                    attribution=attribution,
+                )
+
         return DryRunBarReport(
             decision_bar_ms=bar_ms,
             skipped_idempotent=False,
@@ -384,7 +648,9 @@ class DryRunSession:
             fill_count=len(fills_this_bar),
             funding_event_count=len(settled_funding),
             account_after=snap_post,
-            reconciliation=self._broker.reconcile(),
+            reconciliation=recon,
+            kill_switch_triggered=self._kill_switch.active,
+            kill_switch_reason=self._kill_switch.reason,
         )
 
 
@@ -397,26 +663,79 @@ def run_dry_run(
     market_stream: MarketStream | None = None,
     stop_requested: Callable[[], bool] | None = None,
     on_bar: Callable[[DryRunBarReport], None] | None = None,
+    log_stream: TextIO | None = None,
+    notifier: WebhookNotifier | None = None,
+    install_signal_handlers: bool = False,
 ) -> DryRunSessionResult:
     """Execute a locked Factor Portfolio in pure-CPU Mainnet-feed Dry-Run Mode."""
-    required_fields = _collect_required_fields(portfolio_config)
-    feed = PublicMainnetFeed(
-        http=http,
-        clock=clock,
-        config=PublicMainnetFeedConfig(
-            endpoints=config.endpoints,
-            symbols=config.symbols,
-            store_dir=config.store_dir,
-            warmup_bars=config.warmup_bars,
-            required_fields=required_fields,
-            poll_interval_seconds=config.poll_interval_seconds,
-            once=config.once,
-        ),
-        market_stream=market_stream,
+    logger: StructuredJsonLogger | None = (
+        StructuredJsonLogger(clock=clock, mode="dry-run", stream=log_stream)
+        if log_stream is not None
+        else None
     )
+    resolved_notifier: WebhookNotifier | None = notifier
+    if resolved_notifier is None and config.webhook is not None and config.webhook.enabled:
+        resolved_notifier = WebhookNotifier(
+            http=http,
+            clock=clock,
+            config=config.webhook,
+            logger=logger,
+        )
 
-    with SQLiteAuditLedger(config.ledger_path) as ledger:
+    required_fields = _collect_required_fields(portfolio_config)
+
+    with (
+        GracefulShutdownController(
+            logger=logger, install_signals=install_signal_handlers
+        ) as shutdown_ctrl,
+        SQLiteAuditLedger(config.ledger_path) as ledger,
+    ):
+
+        def _wait_interruptible(secs: float) -> None:
+            shutdown_ctrl.wait(secs)
+
+        wait_fn: Callable[[float], None] | None = (
+            _wait_interruptible if isinstance(clock, SystemClock) else None
+        )
+        feed = PublicMainnetFeed(
+            http=http,
+            clock=clock,
+            config=PublicMainnetFeedConfig(
+                endpoints=config.endpoints,
+                symbols=config.symbols,
+                store_dir=config.store_dir,
+                warmup_bars=config.warmup_bars,
+                required_fields=required_fields,
+                poll_interval_seconds=config.poll_interval_seconds,
+                once=config.once,
+            ),
+            market_stream=market_stream,
+            wait_fn=wait_fn,
+        )
+        if config.acknowledge_kill_switch_note is not None:
+            acknowledge_kill_switch(
+                ledger,
+                clock=clock,
+                operator_note=config.acknowledge_kill_switch_note,
+                rebaseline_peak_equity=config.rebaseline_peak_equity,
+                logger=logger,
+            )
+
+        # Enforce persisted Kill-Switch latch BEFORE fetching market feed or opening orders.
         existing_state = ledger.load_state()
+        if existing_state is not None and existing_state.kill_switch_active:
+            startup_guard = KillSwitchGuard(
+                ledger=ledger,
+                clock=clock,
+                mode="dry-run",
+                portfolio_name=portfolio_config.name,
+                config=config.kill_switch,
+                default_drawdown_kill_threshold=portfolio_config.risk_envelope.drawdown_kill_threshold,
+                logger=logger,
+                notifier=resolved_notifier,
+            )
+            startup_guard.enforce_startup_latch()
+
         resume_bar_ms = existing_state.last_decision_bar_ms if existing_state is not None else 0
         feed.bootstrap(resume_from_bar_ms=resume_bar_ms)
 
@@ -435,6 +754,9 @@ def run_dry_run(
             ledger=ledger,
             clock=clock,
             initial_equity=config.initial_equity,
+            kill_switch_config=config.kill_switch,
+            logger=logger,
+            notifier=resolved_notifier,
         )
 
         reports: list[DryRunBarReport] = []
@@ -444,15 +766,31 @@ def run_dry_run(
         total_fills = 0
         total_funding = 0
 
+        def _should_stop() -> bool:
+            return shutdown_ctrl.is_stop_requested() or (
+                stop_requested is not None and stop_requested()
+            )
+
+        if logger is not None:
+            logger.info(
+                "session_started",
+                portfolio_name=portfolio_config.name,
+                ledger_path=str(config.ledger_path),
+                symbols=list(feed.symbols),
+                resume_from_bar_ms=resume_bar_ms,
+            )
+
         try:
             while True:
-                if stop_requested is not None and stop_requested():
+                if _should_stop():
                     break
                 if config.max_bars is not None and processed >= config.max_bars:
                     break
                 snapshot = feed.next_decision_bar()
                 if snapshot is None:
-                    break
+                    if market_stream is not None or config.once:
+                        break
+                    continue
                 bar_report = session.process_decision_bar(snapshot)
                 reports.append(bar_report)
                 if bar_report.skipped_idempotent:
@@ -465,11 +803,39 @@ def run_dry_run(
                     total_funding += bar_report.funding_event_count
                 if on_bar is not None:
                     on_bar(bar_report)
+                if bar_report.kill_switch_triggered:
+                    break
                 if config.once and market_stream is None:
                     break
+        except Exception as exc:
+            if logger is not None:
+                logger.critical(
+                    "runtime_exception",
+                    portfolio_name=portfolio_config.name,
+                    error_type=type(exc).__name__,
+                    error_message=str(exc),
+                    last_decision_bar_ms=session.last_decision_bar_ms,
+                )
+            if resolved_notifier is not None:
+                resolved_notifier.notify_runtime_exception(
+                    mode="dry-run",
+                    portfolio_name=portfolio_config.name,
+                    error_type=type(exc).__name__,
+                    error_message=str(exc),
+                    decision_bar_ms=session.last_decision_bar_ms,
+                )
+            raise
         finally:
             feed.close()
             ledger.checkpoint()
+            if logger is not None:
+                logger.info(
+                    "shutdown_completed",
+                    portfolio_name=portfolio_config.name,
+                    signal=shutdown_ctrl.signal_name,
+                    processed_bars=processed,
+                    kill_switch_active=session.kill_switch.active,
+                )
 
         status = ledger.build_status_snapshot()
         reconciliation = broker.reconcile()

@@ -516,7 +516,10 @@ class BacktestBroker:
             pos = self._positions.get(sym)
             cur_qty = pos.quantity if pos is not None else 0.0
 
-            if state is None or state.decision_bar_ms != self._decision_bar_ms:
+            if state is None or (
+                state.decision_bar_ms != self._decision_bar_ms
+                and not (reason == "kill_switch" and abs(target_exp) <= _QTY_EPS)
+            ):
                 if abs(cur_qty) <= _QTY_EPS and abs(target_exp) <= _QTY_EPS:
                     continue
                 raise ExecutionError(
